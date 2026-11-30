@@ -236,7 +236,7 @@ namespace WPEFramework
 
         void EthWifiSwitchTest::onInternetStatusChange(Exchange::INetworkManager::InternetStatus status, const std::string& iface)
         {
-            if (status != Exchange::INetworkManager::INTERNET_NOT_AVAILABLE || iface != nmUtils::ethIface())
+            if ((status != Exchange::INetworkManager::INTERNET_NOT_AVAILABLE && status != Exchange::INetworkManager::CAPTIVE_PORTAL) || iface != nmUtils::ethIface())
                 return;
 
             std::lock_guard<std::mutex> lock(m_mutex);
