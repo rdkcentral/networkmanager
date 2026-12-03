@@ -228,6 +228,12 @@ void NetworkManagerPowerClient::powerThreadLoop()
         }
 
         // PRE_CHANGE event processing below
+        if (fromDeepSleep) {
+            NMLOG_INFO("restarting NetworkDebug.service");
+            if (std::system("systemctl restart --no-block NetworkDebug.service") != 0)
+                NMLOG_ERROR("failed to restart NetworkDebug.service");
+        }
+
         auto sendAck = [transactionId = event.transactionId, this]() {
             sendPowerModePreChangeComplete(transactionId);
         };
