@@ -20,6 +20,7 @@
 #include "NetworkManagerPowerClient.h"
 #include "NetworkManagerLogger.h"
 #include <com/com.h>
+#include <cstdlib>
 
 using namespace WPEFramework;
 using namespace WPEFramework::Exchange;
@@ -53,6 +54,7 @@ NetworkManagerPowerClient::~NetworkManagerPowerClient()
     if (mPowerThread.joinable()) {
         mPowerThread.join();
     }
+    stopNetworkDebugCapture();
     unregisterEvents();
     Close(Core::infinite);
 }
@@ -126,6 +128,7 @@ void NetworkManagerPowerClient::Operational(bool upAndRunning)
         if (mPowerThread.joinable()) {
             mPowerThread.join();
         }
+        stopNetworkDebugCapture();
         unregisterEvents();
     }
 }
@@ -174,6 +177,61 @@ void NetworkManagerPowerClient::unregisterEvents()
 
     mPowerManager->Release();
     mPowerManager = nullptr;
+}
+
+void NetworkManagerPowerClient::startNetworkDebugCapture()
+{
+    stopNetworkDebugCapture(false);
+
+    NMLOG_INFO("starting NetworkDebug.service");
+    if (std::system("systemctl restart --no-block NetworkDebug.service") != 0) {
+        NMLOG_ERROR("failed to start NetworkDebug.service");
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mNetworkDebugTimerMutex);
+        mStopNetworkDebugTimer = false;
+    }
+
+    mNetworkDebugTimerThread = std::thread([this]() {
+        std::unique_lock<std::mutex> lock(mNetworkDebugTimerMutex);
+        const auto deadline = std::chrono::steady_clock::now() + NetworkDebugCaptureTimeout;
+        const bool cancelled = mNetworkDebugTimerCv.wait_until(
+            lock, deadline, [this] { return mStopNetworkDebugTimer; });
+
+        if (cancelled) {
+            return;
+        }
+
+        lock.unlock();
+        NMLOG_INFO("stopping NetworkDebug.service after capture timeout");
+        if (std::system("systemctl stop NetworkDebug.service") != 0) {
+            NMLOG_ERROR("failed to stop NetworkDebug.service");
+        }
+    });
+}
+
+void NetworkManagerPowerClient::stopNetworkDebugCapture(bool stopService)
+{
+    const bool hadActiveCapture = mNetworkDebugTimerThread.joinable();
+
+    {
+        std::lock_guard<std::mutex> lock(mNetworkDebugTimerMutex);
+        mStopNetworkDebugTimer = true;
+    }
+    mNetworkDebugTimerCv.notify_all();
+
+    if (mNetworkDebugTimerThread.joinable()) {
+        mNetworkDebugTimerThread.join();
+    }
+
+    if (stopService && hadActiveCapture) {
+        NMLOG_INFO("stopping NetworkDebug.service during plugin shutdown");
+        if (std::system("systemctl stop NetworkDebug.service") != 0) {
+            NMLOG_ERROR("failed to stop NetworkDebug.service");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -228,10 +286,8 @@ void NetworkManagerPowerClient::powerThreadLoop()
         }
 
         // PRE_CHANGE event processing below
-        if (fromDeepSleep) {
-            NMLOG_INFO("restarting NetworkDebug.service");
-            if (std::system("systemctl restart --no-block NetworkDebug.service") != 0)
-                NMLOG_ERROR("failed to restart NetworkDebug.service");
+        if (toDeepSleep) {
+            startNetworkDebugCapture();
         }
 
         auto sendAck = [transactionId = event.transactionId, this]() {
