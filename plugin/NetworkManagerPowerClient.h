@@ -22,6 +22,7 @@
 #include "Module.h"
 #include <interfaces/IPowerManager.h>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -138,6 +139,8 @@ private:
     void registerEvents();
     void unregisterEvents();
     void powerThreadLoop();
+    void startNetworkDebugCapture();
+    void stopNetworkDebugCapture(bool stopService = true);
 
 
     // -----------------------------------------------------------------------
@@ -169,6 +172,13 @@ private:
     std::atomic<bool>                 mStopThread{false};
     // Cached standby mode from the last PRE_CHANGE event.
     std::atomic<bool>                 mLastChangeStandbyMode{false};
+
+    static constexpr std::chrono::seconds NetworkDebugCaptureTimeout{70};
+
+    std::thread                       mNetworkDebugTimerThread;
+    std::mutex                        mNetworkDebugTimerMutex;
+    std::condition_variable           mNetworkDebugTimerCv;
+    bool                              mStopNetworkDebugTimer{false};
 };
 
 } // namespace Plugin
