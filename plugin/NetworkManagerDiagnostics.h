@@ -83,7 +83,9 @@ namespace WPEFramework
                 // Where a job's onDone/onDrop run.
                 enum class Notify : uint8_t {
                     // On the notifier thread, so a slow or re-entrant callback (a COM-RPC call to another
-                    // process) holds up neither the lane nor a synchronous request queued on it.
+                    // process) holds up neither the lane nor a synchronous request queued on it. Results are
+                    // delivered one at a time: the callback must not wait for another DISPATCHED result
+                    // (see the contract on INetworkManager::IPingCallback).
                     DISPATCHED = 0,
                     // On the lane worker. Only for callbacks that just wake a waiter and never block.
                     INLINE = 1

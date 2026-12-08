@@ -313,6 +313,13 @@ namespace WPEFramework
                 string tripStdDev;
             };
 
+            // Contract for IPingCallback and ITraceCallback: Completed() is called on one thread shared by
+            // every PingAsync/TraceAsync result, so it must return promptly and must not wait for the result
+            // of another PingAsync or TraceAsync request. That includes calling the org.rdk.NetworkManager or
+            // org.rdk.Network Ping/Trace JSON-RPC methods, which use them. Such a wait cannot end before
+            // Completed() returns: it deadlocks, or lasts until the COM-RPC call times out. The synchronous
+            // Ping/Trace may be called.
+
             // Receives the result of one PingAsync request.
             struct EXTERNAL IPingCallback : virtual public Core::IUnknown
             {
