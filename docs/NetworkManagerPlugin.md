@@ -2,7 +2,7 @@
 <a name="head.NetworkManager_Plugin"></a>
 # NetworkManager Plugin
 
-**Version: 4.9.0**
+**Version: 5.0.0**
 
 **Status: :black_circle::black_circle::black_circle:**
 
@@ -23,7 +23,7 @@ org.rdk.NetworkManager interface for Thunder framework.
 <a name="head.Scope"></a>
 ## Scope
 
-This document describes purpose and functionality of the org.rdk.NetworkManager interface (version 4.9.0). It includes detailed specification about its methods provided and notifications sent.
+This document describes purpose and functionality of the org.rdk.NetworkManager interface (version 5.0.0). It includes detailed specification about its methods provided and notifications sent.
 
 <a name="head.Case_Sensitivity"></a>
 ## Case Sensitivity
@@ -270,6 +270,7 @@ This method takes no parameters.
 | :-------- | :-------- | :-------- |
 | result | object |  |
 | result.interface | string | An interface, such as `eth0` or `wlan0`, depending upon availability of the given interface |
+| result.type | string | Type of the primary interface.`ETHERNET`, `WIFI` or `UNKNOWN` (when no active interface is available) |
 
 ### Example
 
@@ -290,7 +291,8 @@ This method takes no parameters.
   "jsonrpc": "2.0",
   "id": 42,
   "result": {
-    "interface": "wlan0"
+    "interface": "wlan0",
+    "type": "WIFI"
   }
 }
 ```
