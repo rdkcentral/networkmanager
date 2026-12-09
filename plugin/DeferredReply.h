@@ -73,6 +73,8 @@ namespace WPEFramework
                 ~PendingReply() { Abandon(); }
 
                 bool IsPending() const { return (_registry != nullptr); }
+                // The plugin that owns the request, or nullptr once answered.
+                Core::IUnknown* Plugin() const;
 
                 // Answers with ERROR_NONE and result as the JSON-RPC result.
                 void Respond(const string& result);
@@ -91,6 +93,9 @@ namespace WPEFramework
 
             // Base for a COM-RPC callback object that completes one deferred request: the derived class
             // implements INTERFACE's methods and answers through _reply.
+            // The callback holds a reference to its plugin, so the plugin's library (with the callback's code)
+            // stays loaded for as long as another process holds the callback, even after the plugin has been
+            // deactivated.
             template <typename INTERFACE>
             class CallbackReply : public INTERFACE
             {
@@ -115,9 +120,19 @@ namespace WPEFramework
                 }
 
             protected:
-                explicit CallbackReply(PendingReply&& reply) : _reply(std::move(reply)) {}
-                ~CallbackReply() override = default;
+                explicit CallbackReply(PendingReply&& reply) : _plugin(reply.Plugin()), _reply(std::move(reply))
+                {
+                    if (_plugin != nullptr)
+                        _plugin->AddRef();
+                }
+                ~CallbackReply() override
+                {
+                    _reply = PendingReply();   // An unanswered reply is answered while the plugin is still referenced.
+                    if (_plugin != nullptr)
+                        _plugin->Release();
+                }
 
+                Core::IUnknown* const _plugin;
                 PendingReply _reply;
             };
 
@@ -128,7 +143,7 @@ namespace WPEFramework
                 // Hands the reply to whatever completes the request; returns the error code of starting it.
                 using Starter = std::function<uint32_t(PendingReply&& reply)>;
 
-                explicit Registry(PluginHost::JSONRPC& owner) : _owner(&owner) {}
+                explicit Registry(PluginHost::JSONRPC& owner) : _owner(&owner), _plugin(owner) {}
                 Registry(const Registry&) = delete;
                 Registry& operator=(const Registry&) = delete;
 
@@ -310,9 +325,15 @@ namespace WPEFramework
                 std::mutex _lock;
                 std::condition_variable _signal;
                 PluginHost::JSONRPC* _owner;
+                Core::IUnknown& _plugin;   // unlike _owner, still valid after Close()
                 std::map<uint64_t, Entry> _pending;
                 uint64_t _lastId = 0;
             };
+
+            inline Core::IUnknown* PendingReply::Plugin() const
+            {
+                return (_registry != nullptr) ? &_registry->_plugin : nullptr;
+            }
 
             inline void PendingReply::Respond(const string& result)
             {

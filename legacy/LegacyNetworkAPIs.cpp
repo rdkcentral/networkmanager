@@ -92,7 +92,9 @@ namespace WPEFramework
 
         Network::~Network()
         {
-            _gNWInstance = nullptr;
+            // A diagnostics callback can keep a deactivated instance alive after a new one was created.
+            if (_gNWInstance == this)
+                _gNWInstance = nullptr;
         }
 
         const string Network::Initialize(PluginHost::IShell*  service )

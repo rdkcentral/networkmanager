@@ -318,7 +318,9 @@ namespace WPEFramework
             // of another PingAsync or TraceAsync request. That includes calling the org.rdk.NetworkManager or
             // org.rdk.Network Ping/Trace JSON-RPC methods, which use them. Such a wait cannot end before
             // Completed() returns: it deadlocks, or lasts until the COM-RPC call times out. The synchronous
-            // Ping/Trace may be called.
+            // Ping/Trace may be called. An in-process callback must also not release the last reference to
+            // this INetworkManager from Completed() or Release(): the implementation would be destroyed on the
+            // thread that is delivering the result.
 
             // Receives the result of one PingAsync request.
             struct EXTERNAL IPingCallback : virtual public Core::IUnknown

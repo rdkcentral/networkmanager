@@ -1918,3 +1918,48 @@ TEST_F(DeferredReplyTest, DirectCallerWaitsForRespond)
 
     EXPECT_TRUE(Parse(reply)["done"].Boolean());
 }
+
+namespace {
+    // A minimal plugin that records its destruction.
+    class OwnerPlugin : public PluginHost::JSONRPC {
+    public:
+        explicit OwnerPlugin(bool& destroyed) : _destroyed(destroyed) {}
+        ~OwnerPlugin() override { _destroyed = true; }
+
+        BEGIN_INTERFACE_MAP(OwnerPlugin)
+        INTERFACE_ENTRY(PluginHost::IDispatcher)
+        END_INTERFACE_MAP
+
+    private:
+        bool& _destroyed;
+    };
+}
+
+// The implementation can hold a callback after its plugin was deactivated; the plugin's code must stay loaded.
+TEST_F(DeferredReplyTest, CallbackKeepsItsPluginAliveUntilReleased)
+{
+    bool destroyed = false;
+    Core::ProxyType<OwnerPlugin> owner = Core::ProxyType<OwnerPlugin>::Create(destroyed);
+    owner->Activate(&service);
+    auto registry = std::make_shared<Plugin::DeferredReply::Registry>(*owner);
+    Exchange::INetworkManager::IPingCallback* held = nullptr;
+
+    string reply;
+    EXPECT_EQ(Plugin::DeferredReply::ReplyLater, registry->Invoke(Core::JSONRPC::Context(1, 14, ""),
+        [&](Plugin::DeferredReply::PendingReply&& pending) {
+            held = Core::Service<Plugin::Diagnostics::PingReply>::Create<Exchange::INetworkManager::IPingCallback>(
+                std::move(pending), string("8.8.8.8"), nullptr);
+            return Core::ERROR_NONE;
+        },
+        ErrorReply, reply));
+
+    // Deactivation: the request is answered and every other reference to the plugin goes away.
+    EXPECT_EQ(1u, registry->Close(Core::ERROR_UNAVAILABLE));
+    registry.reset();
+    owner->Deactivate();
+    owner.Release();
+    EXPECT_FALSE(destroyed);
+
+    held->Release();
+    EXPECT_TRUE(destroyed);
+}
