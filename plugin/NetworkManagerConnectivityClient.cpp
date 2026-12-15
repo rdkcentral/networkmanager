@@ -267,7 +267,8 @@ void NetworkManagerConnectivityClient::LimitedInternetNotification::OnLimitedInt
 void NetworkManagerConnectivityClient::notifyLimitedInternetThresholdExpired()
 {
     std::lock_guard<std::mutex> lock(mLock);
-    if (mProbeOnExpiry) {
+    if (mHasCachedStatus && mCachedStatus == Exchange::INetworkManager::INTERNET_LIMITED)
+    {
         mPendingExpired = true;
     }
 }
