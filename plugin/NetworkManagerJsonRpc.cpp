@@ -578,6 +578,12 @@ namespace WPEFramework
         }
 
         // Failure replies; successful results are built by the Diagnostics::PingReply/TraceReply adapters.
+        // Ping and Trace reply later (see DeferredReply.h): the handler hands the request to the implementation's
+        // diagnostics engine and returns at once, without holding this WPEFramework thread or the implementation's
+        // COM-RPC dispatch thread while ping/traceroute runs. The result comes back through a Diagnostics::PingReply
+        // or TraceReply callback, which builds the JSON-RPC result; the failure shapers below build every error
+        // reply (start failure, timeout, implementation gone, plugin deactivated).
+
         static uint32_t PingFailure(const uint32_t rc, string& reply)
         {
             JsonObject response;
@@ -640,6 +646,10 @@ namespace WPEFramework
             if (parameters.HasLabel("guid"))
                 guid = parameters["guid"].String();
 
+            NMLOG_DEBUG("Ping from channel %u id %u, guid '%s'", context.ChannelId(), context.Sequence(),
+                        guid.c_str());
+            // The starter runs inside Invoke(): it wraps the pending reply in a callback object, hands that to the
+            // implementation and drops its own reference, so from then on only the implementation holds it.
             return _deferredReplies->Invoke(context,
                 [&](DeferredReply::PendingReply&& reply) {
                     using Callback = Exchange::INetworkManager::IPingCallback;
@@ -668,6 +678,9 @@ namespace WPEFramework
             const uint32_t noOfRequest  = parameters["packets"].Number();
             const string guid           = parameters["guid"].String();
 
+            NMLOG_DEBUG("Trace from channel %u id %u, guid '%s'", context.ChannelId(), context.Sequence(),
+                        guid.c_str());
+            // Same flow as Ping.
             return _deferredReplies->Invoke(context,
                 [&](DeferredReply::PendingReply&& reply) {
                     using Callback = Exchange::INetworkManager::ITraceCallback;

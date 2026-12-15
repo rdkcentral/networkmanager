@@ -553,9 +553,20 @@ namespace WPEFramework
             return Core::ERROR_NONE;
         }
 
+        namespace {
+            // Names one diagnostics request in the log: the caller's guid plus a sequence number, so that requests
+            // with an empty or repeated guid can still be told apart.
+            string DiagnosticsTag(const string& guid)
+            {
+                static std::atomic<uint32_t> sequence(0);
+                return guid + "#" + std::to_string(++sequence);
+            }
+        }
+
         uint32_t NetworkManagerImplementation::submitPing(const string& ipversion, const string& endpoint,
                                                           const uint32_t count, const uint16_t timeout,
-                                                          const Notify notify, PingDone done, Dropped dropped)
+                                                          const string& guid, const Notify notify, PingDone done,
+                                                          Dropped dropped)
         {
             if ((ipversion != "IPv4" && ipversion != "IPv6") || !Diagnostics::IsValidEndpoint(endpoint))
             {
@@ -567,6 +578,7 @@ namespace WPEFramework
             const bool ipv6 = (ipversion == "IPv6");
             Diagnostics::Engine::Job job;
             job.argv = Diagnostics::PingArgs(ipv6, count, timeout, endpoint);
+            job.tag = DiagnosticsTag(guid);
             job.deadline = Diagnostics::PingDeadline(count, timeout);
             job.notify = notify;
             job.onDone = [endpoint, done](const Diagnostics::ProcessResult& result) {
@@ -576,15 +588,19 @@ namespace WPEFramework
             };
             job.onDrop = std::move(dropped);
 
+            const string tag = job.tag;
             const uint32_t rc = m_diagnostics->Submit(Diagnostics::Engine::Kind::PING, std::move(job));
             if (rc != Core::ERROR_NONE)
-                NMLOG_WARNING("Ping to %s not started: %u", endpoint.c_str(), rc);
+                NMLOG_WARNING("Ping '%s' to %s not started: %u", tag.c_str(), endpoint.c_str(), rc);
+            else
+                NMLOG_DEBUG("Ping '%s' to %s (%s, count %u, timeout %u s) queued", tag.c_str(), endpoint.c_str(),
+                            ipversion.c_str(), count, timeout);
             return rc;
         }
 
         uint32_t NetworkManagerImplementation::submitTrace(const string& ipversion, const string& endpoint,
-                                                           const uint32_t nqueries, const Notify notify,
-                                                           TraceDone done, Dropped dropped)
+                                                           const uint32_t nqueries, const string& guid,
+                                                           const Notify notify, TraceDone done, Dropped dropped)
         {
             if ((ipversion != "IPv4" && ipversion != "IPv6") || !Diagnostics::IsValidEndpoint(endpoint))
             {
@@ -596,6 +612,7 @@ namespace WPEFramework
             const bool ipv6 = (ipversion == "IPv6");
             Diagnostics::Engine::Job job;
             job.argv = Diagnostics::TraceArgs(ipv6, nqueries, endpoint);
+            job.tag = DiagnosticsTag(guid);
             job.deadline = Diagnostics::TraceDeadline(nqueries);
             job.notify = notify;
             job.onDone = [endpoint, done](const Diagnostics::ProcessResult& result) {
@@ -609,12 +626,19 @@ namespace WPEFramework
             };
             job.onDrop = std::move(dropped);
 
+            const string tag = job.tag;
             const uint32_t rc = m_diagnostics->Submit(Diagnostics::Engine::Kind::TRACE, std::move(job));
             if (rc != Core::ERROR_NONE)
-                NMLOG_WARNING("Trace to %s not started: %u", endpoint.c_str(), rc);
+                NMLOG_WARNING("Trace '%s' to %s not started: %u", tag.c_str(), endpoint.c_str(), rc);
+            else
+                NMLOG_DEBUG("Trace '%s' to %s (%s, %u queries) queued", tag.c_str(), endpoint.c_str(),
+                            ipversion.c_str(), nqueries);
             return rc;
         }
 
+        // The asynchronous entry points: return as soon as the request is queued, so this COM-RPC dispatch
+        // thread (the implementation's only one) is free for other INetworkManager calls. The result arrives later
+        // through callback->Completed(), on the engine's notifier thread.
         uint32_t NetworkManagerImplementation::PingAsync(const string ipversion, const string endpoint,
                                                          const uint32_t noOfRequest, const uint16_t timeOutInSeconds,
                                                          const string guid, IPingCallback* callback)
@@ -623,15 +647,18 @@ namespace WPEFramework
             if (callback == nullptr)
                 return Core::ERROR_BAD_REQUEST;
 
-            // The engine holds a reference until it has delivered the result or stopped without one.
+            // The engine holds a reference until it has delivered the result or stopped without one. The caller
+            // keeps its own reference only until PingAsync returns.
             callback->AddRef();
+            // Completed() is a COM-RPC call back into the caller's process; the reference is released after it.
             auto deliver = [callback](const uint32_t result, const PingResult& ping) {
                 callback->Completed(result, ping);
                 callback->Release();
             };
+            // Engine stopped first: release without Completed(); the caller sees its callback destroyed.
             auto drop = [callback]() { callback->Release(); };
 
-            const uint32_t rc = submitPing(ipversion, endpoint, noOfRequest, timeOutInSeconds,
+            const uint32_t rc = submitPing(ipversion, endpoint, noOfRequest, timeOutInSeconds, guid,
                                            Notify::DISPATCHED, deliver, drop);
             if (rc != Core::ERROR_NONE)
                 callback->Release();
@@ -646,7 +673,7 @@ namespace WPEFramework
             if (callback == nullptr)
                 return Core::ERROR_BAD_REQUEST;
 
-            // The engine holds a reference until it has delivered the result or stopped without one.
+            // Same reference handling as PingAsync.
             callback->AddRef();
             auto deliver = [callback](const uint32_t result, const string& output) {
                 callback->Completed(result, output);
@@ -654,13 +681,15 @@ namespace WPEFramework
             };
             auto drop = [callback]() { callback->Release(); };
 
-            const uint32_t rc = submitTrace(ipversion, endpoint, noOfRequest, Notify::DISPATCHED, deliver, drop);
+            const uint32_t rc = submitTrace(ipversion, endpoint, noOfRequest, guid, Notify::DISPATCHED, deliver, drop);
             if (rc != Core::ERROR_NONE)
                 callback->Release();
             return rc;
         }
 
         namespace {
+            // Wait state of one deprecated synchronous Ping/Trace. Shared with the engine's callbacks, so it stays
+            // valid even if the engine finishes with the request after the caller returned.
             template <typename RESULT>
             struct SyncResult {
                 std::mutex lock;
@@ -687,6 +716,9 @@ namespace WPEFramework
             };
         }
 
+        // Deprecated synchronous Ping/Trace: same engine, but this COM-RPC dispatch thread waits for the result.
+        // Notify::INLINE: the lane worker sets the result itself, so this works even while the notifier thread is
+        // busy in a callback (for example a Completed() that calls this method).
         uint32_t NetworkManagerImplementation::Ping (const string ipversion /* @in */,  const string endpoint /* @in */, const uint32_t noOfRequest /* @in */, const uint16_t timeOutInSeconds /* @in */, const string guid /* @in */, string& response /* @out */)
         {
             LOG_ENTRY_FUNCTION();
@@ -694,7 +726,8 @@ namespace WPEFramework
             auto deliver = [sync](const uint32_t result, const PingResult& ping) { sync->Set(result, ping); };
             auto drop = [sync]() { sync->Set(Core::ERROR_UNAVAILABLE, PingResult{}); };
 
-            uint32_t rc = submitPing(ipversion, endpoint, noOfRequest, timeOutInSeconds, Notify::INLINE, deliver, drop);
+            uint32_t rc = submitPing(ipversion, endpoint, noOfRequest, timeOutInSeconds, guid, Notify::INLINE, deliver,
+                                     drop);
             if (rc != Core::ERROR_NONE)
                 return rc;
 
@@ -712,7 +745,7 @@ namespace WPEFramework
             auto deliver = [sync](const uint32_t result, const string& output) { sync->Set(result, output); };
             auto drop = [sync]() { sync->Set(Core::ERROR_UNAVAILABLE, string()); };
 
-            uint32_t rc = submitTrace(ipversion, endpoint, noOfRequest, Notify::INLINE, deliver, drop);
+            uint32_t rc = submitTrace(ipversion, endpoint, noOfRequest, guid, Notify::INLINE, deliver, drop);
             if (rc != Core::ERROR_NONE)
                 return rc;
 

@@ -19,6 +19,19 @@
 
 #pragma once
 
+// Ping/Trace diagnostics of the NetworkManager implementation (runs in its out-of-process WPEProcess).
+//
+//   COM-RPC dispatch thread ─ Engine::Submit(kind, job) ─► lane FIFO (≤ MaxQueued) ─► lane worker
+//                                   (returns at once)                                  │ ProcessRunner::Run:
+//                                                                                      │ ping/traceroute, no shell,
+//                                                                                      ▼ hard deadline
+//                                   job.onDone(result) ◄─ notifier thread ◄─ finished results (DISPATCHED)
+//                                                       or the lane worker itself (INLINE)
+//
+// One Ping lane and one Trace lane: at most one ping and one traceroute child run at a time, and a Ping never
+// waits behind a Trace. The dispatch thread only validates and queues, so other INetworkManager calls are never
+// held up by a diagnostic.
+
 #include "Module.h"
 #include "INetworkManager.h"
 
@@ -39,16 +52,18 @@ namespace WPEFramework
     {
         namespace Diagnostics
         {
+            // What one child process did.
             struct ProcessResult
             {
-                bool started = false;
-                bool timedOut = false;
+                bool started = false;   // false: pipe/fork failed, nothing ran
+                bool timedOut = false;  // killed at its deadline
                 int status = -1;        // waitpid() status
                 std::string output;     // stdout and stderr, merged
 
                 bool Succeeded() const;
             };
 
+            // Test seam: unit tests replace the real child processes with canned results.
             class IProcessRunner
             {
             public:
@@ -63,7 +78,11 @@ namespace WPEFramework
                 ProcessResult Run(const std::vector<std::string>& argv, const std::chrono::milliseconds deadline, const std::atomic<bool>& cancel) override;
             };
 
+            // IP address (optionally IPv6 with %zone) or DNS hostname; never anything a program could take as an
+            // option or a shell could interpret.
             bool IsValidEndpoint(const std::string& endpoint);
+
+            // Argument vectors (no shell) and deadlines derived from the request, capped at 120 s.
 
             std::vector<std::string> PingArgs(const bool ipv6, const uint32_t count, const uint16_t timeout, const std::string& endpoint);
             std::vector<std::string> TraceArgs(const bool ipv6, const uint32_t nqueries, const std::string& endpoint);
@@ -94,6 +113,7 @@ namespace WPEFramework
                 struct Job
                 {
                     std::vector<std::string> argv;
+                    std::string tag;   // names the request in the log (its guid)
                     std::chrono::milliseconds deadline{0};
                     Notify notify = Notify::DISPATCHED;
                     std::function<void(const ProcessResult&)> onDone;

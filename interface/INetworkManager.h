@@ -338,6 +338,16 @@ namespace WPEFramework
                 virtual void Completed(const uint32_t result /* @in */, const string& output /* @in */) = 0;
             };
 
+            // PingAsync/TraceAsync return as soon as the request is queued:
+            //  - an error code (ERROR_BAD_REQUEST, ERROR_INPROGRESS when that kind's queue is full, ERROR_UNAVAILABLE)
+            //    means nothing was queued and the callback will never be called;
+            //  - ERROR_NONE means the implementation holds a reference to the callback until the request ends with
+            //    exactly one of: Completed(), then Release(); or Release() without Completed(), when the
+            //    implementation stops or its process dies. A caller that waits should treat its callback being
+            //    destroyed without Completed() as ERROR_UNAVAILABLE, and still use a timeout of its own.
+            // Use one callback object per request: Completed() does not say which request it belongs to. guid only
+            // names the request in the implementation's log.
+
             /* @json:omit */
             /* @brief Start ping and return immediately; callback->Completed() is called once with the result unless the implementation shuts down first. */
             virtual uint32_t PingAsync(const string ipversion /* @in */, const string endpoint /* @in */,

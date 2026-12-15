@@ -121,6 +121,7 @@ namespace WPEFramework
 
                 // Register all custom JSON-RPC methods
                 SYSLOG(Logging::Startup, (_T("Registering JSONRPC Methods")));
+                // Before the methods are registered: the Ping/Trace handlers use it.
                 _deferredReplies = std::make_shared<DeferredReply::Registry>(*this);
                 RegisterAllMethods();
 
@@ -158,7 +159,8 @@ namespace WPEFramework
             SYSLOG(Logging::Shutdown, (_T("Deinitializing NetworkManager")));
             if (_networkManager != nullptr)
             {
-                // Answer pending deferred callers before the JSON-RPC dispatcher is deactivated.
+                // Answer pending deferred callers before the JSON-RPC dispatcher is deactivated. Results that
+                // arrive later (the implementation is destroyed further down) are then dropped.
                 if (_deferredReplies)
                 {
                     const size_t answered = _deferredReplies->Close(Core::ERROR_UNAVAILABLE);
@@ -222,6 +224,8 @@ namespace WPEFramework
             if (connection->Id() == _connectionId)
             {
                 ASSERT(_service != nullptr);
+                // The implementation is gone, so pending Ping/Trace results will never come. COM-RPC normally
+                // released its callbacks already (which answers them); this catches anything left.
                 if (_deferredReplies)
                 {
                     const size_t answered = _deferredReplies->Drain(Core::ERROR_UNAVAILABLE);

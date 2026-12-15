@@ -279,6 +279,7 @@ namespace WPEFramework
             Exchange::INetworkManager *_networkManager;
             bool m_useConnectivityCheckMgr;
             Core::Sink<Notification> _notification;
+            // JSON-RPC requests answered later (Ping, Trace); closed in Deinitialize(), drained if the impl dies.
             std::shared_ptr<DeferredReply::Registry> _deferredReplies;
             string m_publicIPAddress;
             string m_publicIPAddressType;

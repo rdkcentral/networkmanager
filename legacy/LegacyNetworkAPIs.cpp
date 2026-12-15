@@ -157,7 +157,8 @@ namespace WPEFramework
 
         void Network::Deinitialize(PluginHost::IShell* /* service */)
         {
-            // Answer pending deferred callers before the JSON-RPC dispatcher is deactivated.
+            // Answer pending deferred callers before the JSON-RPC dispatcher is deactivated. Callbacks still held by
+            // the implementation keep this plugin object (and its library) alive until they are released.
             if (m_deferredReplies)
             {
                 const size_t answered = m_deferredReplies->Close(Core::ERROR_UNAVAILABLE);
@@ -627,6 +628,9 @@ const string CIDR_PREFIXES[CIDR_NETMASK_IP_LEN+1] = {
         }
 
         // Failure reply for ping and trace.
+        // ping and trace work like org.rdk.NetworkManager.1.Ping/Trace (reply later through a Diagnostics::PingReply or
+        // TraceReply callback, see NetworkManagerJsonRpc.cpp); only the result shape differs.
+
         static uint32_t legacyDiagnosticsFailure(const uint32_t rc, string& reply)
         {
             JsonObject response;
@@ -673,6 +677,8 @@ const string CIDR_PREFIXES[CIDR_NETMASK_IP_LEN+1] = {
                 return legacyDiagnosticsFailure(Core::ERROR_UNAVAILABLE, result);
             }
 
+            NMLOG_DEBUG("ping from channel %u id %u, guid '%s'", context.ChannelId(), context.Sequence(),
+                        guid.c_str());
             const uint32_t rc = m_deferredReplies->Invoke(context,
                 [&](DeferredReply::PendingReply&& reply) {
                     using Callback = Exchange::INetworkManager::IPingCallback;
@@ -712,6 +718,8 @@ const string CIDR_PREFIXES[CIDR_NETMASK_IP_LEN+1] = {
                 return legacyDiagnosticsFailure(Core::ERROR_UNAVAILABLE, result);
             }
 
+            NMLOG_DEBUG("trace from channel %u id %u, guid '%s'", context.ChannelId(), context.Sequence(),
+                        guid.c_str());
             const uint32_t rc = m_deferredReplies->Invoke(context,
                 [&](DeferredReply::PendingReply&& reply) {
                     using Callback = Exchange::INetworkManager::ITraceCallback;

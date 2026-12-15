@@ -180,6 +180,8 @@ namespace WPEFramework
                 ::setpgid(pid, pid);
                 ::close(fds[1]);
                 result.started = true;
+                NMLOG_DEBUG("Started %s as pid %d in its own process group; deadline %lld ms", argv[0].c_str(), pid,
+                            static_cast<long long>(deadline.count()));
 
                 const auto end = std::chrono::steady_clock::now() + deadline;
                 int readFd = fds[0];
@@ -210,7 +212,11 @@ namespace WPEFramework
                             const ssize_t length = ::read(readFd, buffer, sizeof(buffer));
                             if (length > 0)
                             {
+                                // Keep reading past the cap so the child never blocks on a full pipe.
                                 const size_t room = MaxOutputBytes - std::min(MaxOutputBytes, result.output.size());
+                                if ((room > 0) && (static_cast<size_t>(length) > room))
+                                    NMLOG_DEBUG("Output of %s (pid %d) exceeds %zu bytes; the rest is discarded",
+                                                argv[0].c_str(), pid, MaxOutputBytes);
                                 result.output.append(buffer, std::min(static_cast<size_t>(length), room));
                                 continue;
                             }
@@ -240,6 +246,9 @@ namespace WPEFramework
 
                 if (!exited || (readFd >= 0))
                 {
+                    NMLOG_DEBUG("Killing process group %d of %s: %s", pid, argv[0].c_str(),
+                                (result.timedOut ? "deadline passed" : (cancel.load() ? "engine stopping"
+                                                                                       : "output still open")));
                     // The group outlives a reaped leader while any member is left, so this still reaches descendants.
                     ::kill(-pid, SIGKILL);
                     if (!exited)
@@ -254,6 +263,10 @@ namespace WPEFramework
                     ::close(readFd);
 
                 result.status = status;
+                NMLOG_DEBUG("%s (pid %d) ended: %s %d, %zu bytes of output", argv[0].c_str(), pid,
+                            (WIFEXITED(status) ? "exit status" : "signal"),
+                            (WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? WTERMSIG(status) : -1)),
+                            result.output.size());
                 return result;
             }
 
@@ -301,6 +314,8 @@ namespace WPEFramework
                 return Capped(static_cast<int64_t>(nqueries) * TraceMsPerQuery + DeadlineMarginMs);
             }
 
+            // Moved unchanged from the old popen() implementation: values keep ping's own text (e.g. packetLoss " 0",
+            // tripMax "20.197 ms" from busybox), because JSON-RPC callers have always received them that way.
             Exchange::INetworkManager::PingResult ParsePing(const ProcessResult& result)
             {
                 Exchange::INetworkManager::PingResult ping{};
@@ -380,6 +395,12 @@ namespace WPEFramework
                 return ping;
             }
 
+            // "ping 'guid'" or "traceroute6 'guid'", to name a job in the log.
+            static string Name(const Engine::Job& job)
+            {
+                return (job.argv.empty() ? string("?") : job.argv[0]) + " '" + job.tag + "'";
+            }
+
             Engine::Engine(std::shared_ptr<IProcessRunner> runner)
                 : _runner(std::move(runner))
                 , _stop(false)
@@ -394,24 +415,38 @@ namespace WPEFramework
                 Stop();
             }
 
+            // Runs on the caller's thread (the implementation's COM-RPC dispatch thread) and never blocks on a
+            // child: it only queues the job for the lane worker.
             uint32_t Engine::Submit(const Kind kind, Job&& job)
             {
                 Lane& lane = _lanes[static_cast<uint8_t>(kind)];
                 std::lock_guard<std::mutex> guard(lane.lock);
                 if (_stop.load())
+                {
+                    NMLOG_DEBUG("%s not queued: engine stopped", Name(job).c_str());
                     return Core::ERROR_UNAVAILABLE;
+                }
                 // Undelivered results count too: a notifier stuck in a slow callback must not let the lane keep
                 // admitting jobs whose results would pile up behind it.
                 if ((lane.queue.size() + lane.undelivered) >= MaxQueued)
+                {
+                    NMLOG_DEBUG("%s not queued: lane full (%zu waiting to run, %zu waiting for delivery)",
+                                Name(job).c_str(), lane.queue.size(), lane.undelivered);
                     return Core::ERROR_INPROGRESS;
+                }
+                NMLOG_DEBUG("%s queued at position %zu (%zu waiting for delivery)", Name(job).c_str(),
+                            lane.queue.size() + 1, lane.undelivered);
                 lane.queue.push_back(std::move(job));
                 lane.signal.notify_one();
                 return Core::ERROR_NONE;
             }
 
+            // Every job submitted ends with exactly one of onDone or onDrop. Stop() calls onDrop for each job that
+            // has not reached onDone: queued jobs, the running ones (their children are killed) and finished
+            // results the notifier has not delivered yet.
             void Engine::Stop()
             {
-                _stop.store(true);
+                _stop.store(true);   // the runner sees it too and kills running children
 
                 std::deque<Job> dropped;
                 for (Lane& lane : _lanes)
@@ -435,6 +470,7 @@ namespace WPEFramework
                 }
                 for (Job& job : dropped)
                 {
+                    NMLOG_DEBUG("%s dropped while queued: engine stopping", Name(job).c_str());
                     if (job.onDrop)
                         job.onDrop();
                 }
@@ -449,11 +485,13 @@ namespace WPEFramework
                 }
                 for (Finished& finished : undelivered)
                 {
+                    NMLOG_DEBUG("%s result dropped before delivery: engine stopping", Name(finished.job).c_str());
                     if (finished.job.onDrop)
                         finished.job.onDrop();
                 }
             }
 
+            // Lane worker: runs one child at a time, in FIFO order.
             void Engine::Work(Lane& lane)
             {
                 while (true)
@@ -468,9 +506,15 @@ namespace WPEFramework
                         lane.queue.pop_front();
                     }
 
+                    NMLOG_DEBUG("%s starting", Name(job).c_str());
+                    const auto started = std::chrono::steady_clock::now();
                     const ProcessResult result = _runner->Run(job.argv, job.deadline, _stop);
+                    NMLOG_DEBUG("%s finished after %lld ms", Name(job).c_str(),
+                                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - started).count()));
                     if (_stop.load())
                     {
+                        NMLOG_DEBUG("%s dropped: engine stopping", Name(job).c_str());
                         if (job.onDrop)
                             job.onDrop();
                         return;
@@ -484,6 +528,8 @@ namespace WPEFramework
                         job.onDone(result);
                         continue;
                     }
+                    // Hand the result to the notifier and take the next job at once; until the result has been
+                    // delivered it still takes one of the lane's MaxQueued places (see Submit()).
                     {
                         std::lock_guard<std::mutex> guard(lane.lock);
                         ++lane.undelivered;
@@ -494,6 +540,7 @@ namespace WPEFramework
                 }
             }
 
+            // Notifier thread: delivers DISPATCHED results one at a time, in the order they finished.
             void Engine::Deliver()
             {
                 while (true)
@@ -507,7 +554,12 @@ namespace WPEFramework
                         finished = std::move(_finished.front());
                         _finished.pop_front();
                     }
+                    NMLOG_DEBUG("%s delivering result", Name(finished.job).c_str());
+                    const auto started = std::chrono::steady_clock::now();
                     finished.job.onDone(finished.result);
+                    NMLOG_DEBUG("%s result delivered in %lld ms", Name(finished.job).c_str(),
+                                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - started).count()));
 
                     std::lock_guard<std::mutex> guard(finished.lane->lock);
                     --finished.lane->undelivered;

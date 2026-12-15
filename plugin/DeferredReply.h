@@ -19,9 +19,27 @@
 
 #pragma once
 
-// Deferred JSON-RPC replies for any Thunder plugin. This is the only place that depends on Thunder's
-// deferred-reply conventions; porting to another Thunder release or to CallbackFunction registration
-// should only need changes here. Depends on nothing but Thunder and the including plugin's Module.h.
+// Deferred JSON-RPC replies for any Thunder plugin.
+//
+// A JSON-RPC handler normally answers by returning. A handler whose work takes long (for example a Ping that
+// runs in another process) can instead return ReplyLater: Thunder then sends no response, and the plugin sends
+// it later with PluginHost::JSONRPC::Response(context, ...), on the caller's channel and with the caller's id.
+// The WPEFramework thread that ran the handler is free in the meantime.
+//
+//   handler ──► Registry::Invoke(context, start, onFailure, result)
+//                 ├─ registers the request (an Entry) and creates its PendingReply
+//                 ├─ start(PendingReply): hands it to whatever completes the request (e.g. a COM-RPC callback)
+//                 └─ returns ReplyLater (connected caller), or waits and returns the result (direct caller)
+//   later:     PendingReply::Respond(json) / Fail(error) ──► Registry ──► JSONRPC::Response(context, ...)
+//   teardown:  Registry::Close() / Drain() answer every request that is still pending
+//
+// Every request accepted by Invoke() is answered exactly once: whichever of completion, failure, release of the
+// PendingReply or Close()/Drain() reaches the Entry first (under Registry::_lock) sends the answer and removes
+// the Entry; the others find it gone and do nothing.
+//
+// This is the only place that depends on Thunder's deferred-reply conventions; porting to another Thunder
+// release or to CallbackFunction registration should only need changes here. Depends on nothing but Thunder
+// and the including plugin's Module.h.
 
 #include "Module.h"
 
@@ -30,6 +48,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+
+// Debug log hook: the plugin's Module.h may route it to the plugin's logger; otherwise nothing is logged.
+#ifndef DEFERRED_REPLY_DEBUG
+#define DEFERRED_REPLY_DEBUG(...)
+#endif
 
 namespace WPEFramework
 {
@@ -45,7 +68,7 @@ namespace WPEFramework
             constexpr uint32_t DirectCallerChannel = static_cast<uint32_t>(~0);
 
             // Turns a failure code into the handler's return code and its JSON-RPC result (or error text).
-            // Method-specific.
+            // Method-specific: e.g. NetworkManager.1.Trace answers most failures with {"success":false}.
             using FailureShaper = std::function<uint32_t(const uint32_t error, string& reply)>;
 
             class Registry;
@@ -53,6 +76,9 @@ namespace WPEFramework
             // The right and the duty to answer one deferred request. Move-only; answers at most once.
             // Destroying it unanswered abandons the request, which is then answered as failed with
             // ERROR_UNAVAILABLE.
+            // It is moved, never copied: from Registry::Invoke() into the starter, then into the object that
+            // completes the request (a CallbackReply). Each move leaves the source empty, so only one owner
+            // can ever answer.
             class PendingReply
             {
             public:
@@ -62,7 +88,7 @@ namespace WPEFramework
                 {
                     if (this != &other)
                     {
-                        Abandon();
+                        Abandon();   // the request this object held so far is given up, not leaked
                         _registry = std::move(other._registry);
                         _id = other._id;
                     }
@@ -87,8 +113,9 @@ namespace WPEFramework
                     : _registry(registry), _id(id) {}
                 void Abandon();
 
-                std::shared_ptr<Registry> _registry;
-                uint64_t _id = 0;
+                // Holds the Registry alive: a late completion after the plugin dropped its Registry still finds it.
+                std::shared_ptr<Registry> _registry;   // nullptr once answered (or never set)
+                uint64_t _id = 0;                      // the Entry in _registry
             };
 
             // Base for a COM-RPC callback object that completes one deferred request: the derived class
@@ -96,6 +123,8 @@ namespace WPEFramework
             // The callback holds a reference to its plugin, so the plugin's library (with the callback's code)
             // stays loaded for as long as another process holds the callback, even after the plugin has been
             // deactivated.
+            // Create it with Core::Service<Derived>::Create<INTERFACE>(std::move(reply), ...): the result is
+            // reference counted, so the implementation can AddRef() it and Release() it from another process.
             template <typename INTERFACE>
             class CallbackReply : public INTERFACE
             {
@@ -125,6 +154,8 @@ namespace WPEFramework
                     if (_plugin != nullptr)
                         _plugin->AddRef();
                 }
+                // Runs when the last reference is released: normally after the result was delivered; without a
+                // result when the implementation stopped or its process died (COM-RPC releases its references).
                 ~CallbackReply() override
                 {
                     _reply = PendingReply();   // An unanswered reply is answered while the plugin is still referenced.
@@ -137,6 +168,8 @@ namespace WPEFramework
             };
 
             // One per plugin: tracks every deferred request of that plugin until it has been answered.
+            // Owned through std::shared_ptr: every PendingReply holds a reference, so the Registry outlives the
+            // plugin's own pointer to it for as long as any request object exists.
             class Registry : public std::enable_shared_from_this<Registry>
             {
             public:
@@ -149,6 +182,11 @@ namespace WPEFramework
 
                 // Returns ReplyLater for connected callers; direct callers wait here and get the result
                 // synchronously. A start failure is returned synchronously, shaped by onFailure.
+                //
+                // "Start window": while start() runs, the request is already registered, so a fast completion,
+                // a failure or Close()/Drain() can answer it at once. Only an abandon (the PendingReply destroyed
+                // unanswered) is just recorded, because start() may still fail: its own error code must then be
+                // returned, not ERROR_UNAVAILABLE.
                 uint32_t Invoke(const Core::JSONRPC::Context& context, const Starter& start,
                                 const FailureShaper& onFailure, string& reply)
                 {
@@ -159,11 +197,18 @@ namespace WPEFramework
                     {
                         std::lock_guard<std::mutex> guard(_lock);
                         if (_owner == nullptr)
+                        {
+                            DEFERRED_REPLY_DEBUG("Registry closed: channel %u id %u answered with ERROR_UNAVAILABLE",
+                                                 context.ChannelId(), context.Sequence());
                             return onFailure(Core::ERROR_UNAVAILABLE, reply);
+                        }
                         id = ++_lastId;
                         _pending.emplace(std::piecewise_construct, std::forward_as_tuple(id),
-                                         std::forward_as_tuple(context, onFailure, direct));
+                                         std::forward_as_tuple(id, context, onFailure, direct));
                     }
+                    DEFERRED_REPLY_DEBUG("Entry %llu registered for channel %u id %u (%s)",
+                                         static_cast<unsigned long long>(id), context.ChannelId(), context.Sequence(),
+                                         (direct ? "direct caller: waits here for the result" : "reply later"));
 
                     uint32_t rc;
                     {
@@ -174,7 +219,12 @@ namespace WPEFramework
                     std::unique_lock<std::mutex> guard(_lock);
                     auto it = _pending.find(id);
                     if (it == _pending.end())
-                        return ReplyLater;   // Already answered while start() was running (completion or Drain/Close).
+                    {
+                        // Already answered while start() was running (fast completion, Drain or Close).
+                        DEFERRED_REPLY_DEBUG("Entry %llu answered while starting; handler returns ReplyLater",
+                                             static_cast<unsigned long long>(id));
+                        return ReplyLater;
+                    }
 
                     // A direct caller's entry stays until collected below: if it was already answered while
                     // start() was running, that first answer wins over the start error.
@@ -182,25 +232,36 @@ namespace WPEFramework
                     {
                         _pending.erase(it);
                         guard.unlock();
+                        DEFERRED_REPLY_DEBUG("Entry %llu not started (error %u); answered synchronously and removed",
+                                             static_cast<unsigned long long>(id), rc);
                         return onFailure(rc, reply);
                     }
 
+                    // Started: from now on an abandon answers at once (with ERROR_UNAVAILABLE).
                     it->second.starting = false;
                     if (it->second.abandoned && !it->second.done && Answer(it->second, Core::ERROR_UNAVAILABLE))
                         _pending.erase(it);
 
                     if (!direct)
+                    {
+                        DEFERRED_REPLY_DEBUG("Entry %llu started; handler returns ReplyLater (%zu pending)",
+                                             static_cast<unsigned long long>(id), _pending.size());
                         return ReplyLater;
+                    }
 
+                    // Direct caller: its reply cannot be sent later, so wait here until Send() stores it.
                     _signal.wait(guard, [this, id] { return _pending.at(id).done; });
                     it = _pending.find(id);
                     reply = it->second.reply;
                     const uint32_t code = it->second.code;
                     _pending.erase(it);
+                    DEFERRED_REPLY_DEBUG("Entry %llu: direct caller gets code %u; removed",
+                                         static_cast<unsigned long long>(id), code);
                     return code;
                 }
 
                 // Answers every pending request as failed with error; returns how many were answered.
+                // Used when the implementation is lost but the plugin stays up for now.
                 size_t Drain(const uint32_t error)
                 {
                     std::lock_guard<std::mutex> guard(_lock);
@@ -219,13 +280,15 @@ namespace WPEFramework
             private:
                 friend class PendingReply;
 
+                // One accepted request.
                 struct Entry
                 {
-                    Entry(const Core::JSONRPC::Context& requestContext, const FailureShaper& failureShaper,
-                          const bool directCaller)
-                        : context(requestContext), onFailure(failureShaper), direct(directCaller) {}
+                    Entry(const uint64_t entryId, const Core::JSONRPC::Context& requestContext,
+                          const FailureShaper& failureShaper, const bool directCaller)
+                        : id(entryId), context(requestContext), onFailure(failureShaper), direct(directCaller) {}
 
-                    const Core::JSONRPC::Context context;
+                    const uint64_t id;
+                    const Core::JSONRPC::Context context;   // caller's channel and request id: where the reply goes
                     const FailureShaper onFailure;
                     const bool direct;
                     bool starting = true;     // Invoke() is still inside start()
@@ -235,11 +298,15 @@ namespace WPEFramework
                     string reply;
                 };
 
+                // Entry points of PendingReply (see the inline definitions at the end of this file).
                 void Respond(const uint64_t id, const string& result)
                 {
                     std::lock_guard<std::mutex> guard(_lock);
                     auto it = _pending.find(id);
-                    if ((it != _pending.end()) && !it->second.done && Send(it->second, Core::ERROR_NONE, result))
+                    if ((it == _pending.end()) || it->second.done)
+                        DEFERRED_REPLY_DEBUG("Entry %llu already answered; late result ignored",
+                                             static_cast<unsigned long long>(id));
+                    else if (Send(it->second, Core::ERROR_NONE, result))
                         _pending.erase(it);
                 }
 
@@ -247,7 +314,10 @@ namespace WPEFramework
                 {
                     std::lock_guard<std::mutex> guard(_lock);
                     auto it = _pending.find(id);
-                    if ((it != _pending.end()) && !it->second.done && Answer(it->second, error))
+                    if ((it == _pending.end()) || it->second.done)
+                        DEFERRED_REPLY_DEBUG("Entry %llu already answered; late failure %u ignored",
+                                             static_cast<unsigned long long>(id), error);
+                    else if (Answer(it->second, error))
                         _pending.erase(it);
                 }
 
@@ -259,9 +329,18 @@ namespace WPEFramework
                         return;
                     // While starting, Invoke() decides: a start failure must be answered with its own code.
                     if (it->second.starting)
+                    {
                         it->second.abandoned = true;
-                    else if (Answer(it->second, Core::ERROR_UNAVAILABLE))
-                        _pending.erase(it);
+                        DEFERRED_REPLY_DEBUG("Entry %llu released while starting; Invoke() decides how to answer",
+                                             static_cast<unsigned long long>(id));
+                    }
+                    else
+                    {
+                        DEFERRED_REPLY_DEBUG("Entry %llu released without a result; answering ERROR_UNAVAILABLE",
+                                             static_cast<unsigned long long>(id));
+                        if (Answer(it->second, Core::ERROR_UNAVAILABLE))
+                            _pending.erase(it);
+                    }
                 }
 
                 size_t DrainLocked(const uint32_t error)
@@ -275,6 +354,8 @@ namespace WPEFramework
                             continue;
                         }
                         ++answered;
+                        DEFERRED_REPLY_DEBUG("Entry %llu answered by drain with error %u",
+                                             static_cast<unsigned long long>(it->first), error);
                         if (Answer(it->second, error))
                             it = _pending.erase(it);
                         else
@@ -296,6 +377,8 @@ namespace WPEFramework
                 {
                     if (entry.direct)
                     {
+                        DEFERRED_REPLY_DEBUG("Entry %llu answered with code %u; waking its direct caller",
+                                             static_cast<unsigned long long>(entry.id), code);
                         entry.done = true;
                         entry.code = code;
                         entry.reply = reply;
@@ -305,9 +388,10 @@ namespace WPEFramework
 
                     if (_owner != nullptr)
                     {
+                        uint32_t sent;
                         if (code == Core::ERROR_NONE)
                         {
-                            _owner->Response(entry.context, reply);
+                            sent = _owner->Response(entry.context, reply);
                         }
                         else
                         {
@@ -315,26 +399,42 @@ namespace WPEFramework
                             error.SetError(code);
                             if (!reply.empty())
                                 error.Text = reply;
-                            _owner->Response(entry.context, error);
+                            sent = _owner->Response(entry.context, error);
                         }
+                        // Thunder fails the submit when the caller's channel is gone (client disconnected or
+                        // timed out); the reply is then dropped, which is harmless.
+                        DEFERRED_REPLY_DEBUG("Entry %llu answered with code %u on channel %u id %u: %s; removed",
+                                             static_cast<unsigned long long>(entry.id), code,
+                                             entry.context.ChannelId(), entry.context.Sequence(),
+                                             (sent == Core::ERROR_NONE ? "sent" : "caller gone, reply dropped"));
+                    }
+                    else
+                    {
+                        DEFERRED_REPLY_DEBUG("Entry %llu answered with code %u after Close(); not sent",
+                                             static_cast<unsigned long long>(entry.id), code);
                     }
                     return true;
                 }
 
             private:
-                std::mutex _lock;
-                std::condition_variable _signal;
-                PluginHost::JSONRPC* _owner;
-                Core::IUnknown& _plugin;   // unlike _owner, still valid after Close()
+                std::mutex _lock;                   // guards everything below
+                std::condition_variable _signal;    // wakes direct callers waiting in Invoke()
+                PluginHost::JSONRPC* _owner;        // sends the replies; nullptr after Close()
+                Core::IUnknown& _plugin;            // unlike _owner, still valid after Close()
                 std::map<uint64_t, Entry> _pending;
                 uint64_t _lastId = 0;
             };
+
+            // PendingReply's methods that use Registry are defined here, after Registry: inside PendingReply's
+            // class body Registry is still an incomplete type (it needs PendingReply complete itself), so its
+            // members cannot be called there.
 
             inline Core::IUnknown* PendingReply::Plugin() const
             {
                 return (_registry != nullptr) ? &_registry->_plugin : nullptr;
             }
 
+            // Each of these empties the PendingReply first, so a second call (or the destructor) does nothing.
             inline void PendingReply::Respond(const string& result)
             {
                 if (_registry != nullptr)

@@ -107,6 +107,9 @@ namespace WPEFramework {
             std::shared_ptr<WPEFramework::JSONRPC::SmartLinkType<WPEFramework::Core::JSON::IElement>> m_networkmanager;
             //WPEFramework::Exchange::INetworkManager* m_nwmgr;
             NetworkManagerTimer m_timer;
+            // ping/trace requests answered later (see DeferredReply.h); closed in Deinitialize(). This plugin holds no
+            // connection to the NetworkManager implementation: if that process dies, COM-RPC releases the callbacks,
+            // which answers their requests.
             std::shared_ptr<DeferredReply::Registry> m_deferredReplies;
 
             bool m_subsIfaceStateChange;
