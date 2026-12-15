@@ -66,6 +66,9 @@ namespace WPEFramework
             // Channel id used by in-process IDispatcher::Invoke callers (e.g. UtilsJsonrpcDirectLink);
             // a later reply cannot reach them.
             constexpr uint32_t DirectCallerChannel = static_cast<uint32_t>(~0);
+            // Request id Thunder passes when the request has no "id" (a JSON-RPC notification); Thunder sends no
+            // response to it, so a deferred reply must not be sent either.
+            constexpr uint32_t NoRequestId = static_cast<uint32_t>(~0);
 
             // Turns a failure code into the handler's return code and its JSON-RPC result (or error text).
             // Method-specific: e.g. NetworkManager.1.Trace answers most failures with {"success":false}.
@@ -208,7 +211,9 @@ namespace WPEFramework
                     }
                     DEFERRED_REPLY_DEBUG("Entry %llu registered for channel %u id %u (%s)",
                                          static_cast<unsigned long long>(id), context.ChannelId(), context.Sequence(),
-                                         (direct ? "direct caller: waits here for the result" : "reply later"));
+                                         (direct ? "direct caller: waits here for the result"
+                                                 : (context.Sequence() == NoRequestId ? "notification: no reply"
+                                                                                      : "reply later")));
 
                     uint32_t rc;
                     {
@@ -285,12 +290,14 @@ namespace WPEFramework
                 {
                     Entry(const uint64_t entryId, const Core::JSONRPC::Context& requestContext,
                           const FailureShaper& failureShaper, const bool directCaller)
-                        : id(entryId), context(requestContext), onFailure(failureShaper), direct(directCaller) {}
+                        : id(entryId), context(requestContext), onFailure(failureShaper), direct(directCaller)
+                        , notification(!directCaller && (requestContext.Sequence() == NoRequestId)) {}
 
                     const uint64_t id;
                     const Core::JSONRPC::Context context;   // caller's channel and request id: where the reply goes
                     const FailureShaper onFailure;
                     const bool direct;
+                    const bool notification;  // no "id": answered (removed) like any other entry, but never sent
                     bool starting = true;     // Invoke() is still inside start()
                     bool abandoned = false;   // the PendingReply was destroyed unanswered while starting
                     bool done = false;        // direct callers only: answered, waiting to be collected
@@ -386,7 +393,12 @@ namespace WPEFramework
                         return false;
                     }
 
-                    if (_owner != nullptr)
+                    if (entry.notification)
+                    {
+                        DEFERRED_REPLY_DEBUG("Entry %llu answered with code %u: request had no id; nothing sent",
+                                             static_cast<unsigned long long>(entry.id), code);
+                    }
+                    else if (_owner != nullptr)
                     {
                         uint32_t sent;
                         if (code == Core::ERROR_NONE)

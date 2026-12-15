@@ -1858,6 +1858,27 @@ TEST_F(DeferredReplyTest, CompletionInsideStartIsDeliveredOnce)
     EXPECT_TRUE(message["result"].Object()["fast"].Boolean());
 }
 
+// A JSON-RPC notification (no "id"; Thunder passes id ~0) gets no response from Thunder, so none may be sent later.
+TEST_F(DeferredReplyTest, RequestWithoutIdIsNeverAnswered)
+{
+    EXPECT_CALL(service, Submit(::testing::_, ::testing::_)).Times(0);
+    auto registry = std::make_shared<Plugin::DeferredReply::Registry>(*plugin);
+    const Core::JSONRPC::Context notification(1, Plugin::DeferredReply::NoRequestId, "");
+    Plugin::DeferredReply::PendingReply completed;
+    Plugin::DeferredReply::PendingReply pending;
+
+    string reply;
+    EXPECT_EQ(Plugin::DeferredReply::ReplyLater, registry->Invoke(notification,
+        [&](Plugin::DeferredReply::PendingReply&& reply) { completed = std::move(reply); return Core::ERROR_NONE; },
+        ErrorReply, reply));
+    EXPECT_EQ(Plugin::DeferredReply::ReplyLater, registry->Invoke(notification,
+        [&](Plugin::DeferredReply::PendingReply&& reply) { pending = std::move(reply); return Core::ERROR_NONE; },
+        ErrorReply, reply));
+
+    completed.Respond("{\"success\":true}");
+    EXPECT_EQ(1u, registry->Close(Core::ERROR_UNAVAILABLE));
+}
+
 TEST_F(DeferredReplyTest, FailUsesTheRequestsFailureShaper)
 {
     ExpectOneReplyOnChannel1();
