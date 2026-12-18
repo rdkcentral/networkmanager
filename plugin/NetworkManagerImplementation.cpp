@@ -313,7 +313,7 @@ namespace WPEFramework
         }
 
         /* @brief Set STUN Endpoint to be used to identify Public IP */
-        uint32_t NetworkManagerImplementation::SetStunEndpoint (string endpoint /* @in */, const uint32_t port /* @in */, const uint32_t bindTimeout /* @in */, const uint32_t cacheTimeout /* @in */)
+        uint32_t NetworkManagerImplementation::SetStunEndpoint (const string& endpoint /* @in */, const uint32_t port /* @in */, const uint32_t bindTimeout /* @in */, const uint32_t cacheTimeout /* @in */)
         {
             LOG_ENTRY_FUNCTION();
 
@@ -330,7 +330,7 @@ namespace WPEFramework
             }
 
             if (!endpoint.empty())
-                m_stunEndpoint = std::move(endpoint);
+                m_stunEndpoint = endpoint;
 
             if (0 != port)
                 m_stunPort = port;
@@ -1052,7 +1052,7 @@ namespace WPEFramework
             return;
         }
 
-        void NetworkManagerImplementation::ReportActiveInterfaceChange(string prevActiveInterface, const string currentActiveinterface)
+        void NetworkManagerImplementation::ReportActiveInterfaceChange(const string& prevActiveInterface, const string currentActiveinterface)
         {
             LOG_ENTRY_FUNCTION();
 
@@ -1068,7 +1068,7 @@ namespace WPEFramework
             }
 
             {
-                ActiveInterfaceChangeData eventData{std::move(prevActiveInterface), currentActiveinterface};
+                ActiveInterfaceChangeData eventData{prevActiveInterface, currentActiveinterface};
                 NMLOG_INFO("Posting onActiveInterfaceChange %s", currentActiveinterface.c_str());
                 enqueueEvent(NM_ON_ACTIVEINTERFACE_CHANGE, std::move(eventData));
             }
@@ -1156,7 +1156,7 @@ namespace WPEFramework
             }
         }
 
-        void NetworkManagerImplementation::ReportInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, string interface, const string& reason)
+        void NetworkManagerImplementation::ReportInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string& interface, const string& reason)
         {
             LOG_ENTRY_FUNCTION();
 #if USE_TELEMETRY
@@ -1172,7 +1172,7 @@ namespace WPEFramework
 #endif
             {
                 string noInternetReason = (currState == Exchange::INetworkManager::INTERNET_NOT_AVAILABLE) ? reason : string();
-                InternetStatusChangeData eventData{prevState, currState, std::move(interface), std::move(noInternetReason)};
+                InternetStatusChangeData eventData{prevState, currState, interface, std::move(noInternetReason)};
                 NMLOG_INFO("Posting onInternetStatusChange with current state as %u", (unsigned)currState);
                 enqueueEvent(NM_ON_INTERNETSTATUS_CHANGE, std::move(eventData));
             }
@@ -1541,7 +1541,7 @@ namespace WPEFramework
 
                 if (oldSignalQuality != newSignalQuality) {
                     oldSignalQuality = newSignalQuality;
-                    NetworkManagerImplementation::ReportWiFiSignalQualityChange(std::move(ssid), strength, noise, snr, newSignalQuality);
+                    NetworkManagerImplementation::ReportWiFiSignalQualityChange(ssid, strength, noise, snr, newSignalQuality);
                 }
 
                 if (newSignalQuality == Exchange::INetworkManager::WIFI_SIGNAL_DISCONNECTED) {
@@ -1560,7 +1560,7 @@ namespace WPEFramework
             m_stopThread.store(false);
         }
 
-        void NetworkManagerImplementation::ReportWiFiStateChange(const Exchange::INetworkManager::WiFiState state, string ssid)
+        void NetworkManagerImplementation::ReportWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string& ssid)
         {
             LOG_ENTRY_FUNCTION();
 
@@ -1589,7 +1589,7 @@ namespace WPEFramework
                 if(INetworkManager::WiFiState::WIFI_STATE_DISCONNECTED == state)
                     reportSSID = getLastConnectedSSID(); /* previously connected SSID, or empty */
                 else
-                    reportSSID = std::move(ssid);     /* SSID currently being attempted */
+                    reportSSID = ssid;                /* SSID currently being attempted */
             }
 
             NMLOG_INFO("Posting onWiFiStateChange (%d) ssid: %s", state, reportSSID.c_str());
@@ -1604,11 +1604,11 @@ namespace WPEFramework
             }
         }
 
-        void NetworkManagerImplementation::ReportWiFiSignalQualityChange(string ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
+        void NetworkManagerImplementation::ReportWiFiSignalQualityChange(const string& ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
         {
             LOG_ENTRY_FUNCTION();
             {
-                WiFiSignalQualityChangeData eventData{std::move(ssid), strength, noise, snr, quality};
+                WiFiSignalQualityChangeData eventData{ssid, strength, noise, snr, quality};
                 NMLOG_INFO("Posting onWiFiSignalQualityChange %d", strength);
                 enqueueEvent(NM_ON_WIFISIGNALQUALITY_CHANGE, std::move(eventData));
             }

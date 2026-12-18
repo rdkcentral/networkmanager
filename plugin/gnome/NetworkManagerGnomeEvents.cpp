@@ -982,7 +982,7 @@ namespace WPEFramework
     {
         if(_instance != nullptr)
         {
-            _instance->ReportWiFiStateChange(static_cast<Exchange::INetworkManager::WiFiState>(state), std::move(ssid));
+            _instance->ReportWiFiStateChange(static_cast<Exchange::INetworkManager::WiFiState>(state), ssid);
 #ifdef ENABLE_MIGRATION_MFRMGR_SUPPORT
             // Handle WiFi state changes for MfrMgr integration
             NetworkManagerMfrManager* mfrManager = NetworkManagerMfrManager::getInstance();
