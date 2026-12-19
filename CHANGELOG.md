@@ -14,6 +14,11 @@ All notable changes to this RDK Service will be documented in this file.
 
 * Changes in CHANGELOG should be updated when commits are added to the main or release branches. There should be one CHANGELOG entry per JIRA Ticket. This is not enforced on sprint branches since there could be multiple changes for the same JIRA ticket during development. 
 
+## [5.2.0] - 2026-12-18
+### Changed
+- Implemented caching logic for GetConnectedSSID/GetWifiState methods.
+- Subscribed to NM events to invalidate/refresh cached data for GetConnectedSSID/GetWifiState.
+
 ## [5.1.0] - 2026-12-15
 ### Changed
 - The `Ping` and `Trace` methods are changed to async methods; The existing JsonRPC will continue respond like Sync Method by having deferred response.
