@@ -65,42 +65,42 @@ namespace WPEFramework
 
             public:
 
-                void onInterfaceStateChange(const Exchange::INetworkManager::InterfaceState state, const string interface) override
+                void onInterfaceStateChange(const Exchange::INetworkManager::InterfaceState state, const string& interface) override
                 {
                     _parent.onInterfaceStateChange(state, interface);
                 }
 
-                void onActiveInterfaceChange(const string prevActiveInterface, const string currentActiveinterface) override
+                void onActiveInterfaceChange(const string& prevActiveInterface, const string& currentActiveinterface) override
                 {
                     _parent.onActiveInterfaceChange(prevActiveInterface, currentActiveinterface);
                 }
 
-                void onIPAddressChange(const string interface, const string ipversion, const string ipaddress, const Exchange::INetworkManager::IPStatus status) override
+                void onIPAddressChange(const string& interface, const string& ipversion, const string& ipaddress, const Exchange::INetworkManager::IPStatus status) override
                 {
                     _parent.onIPAddressChange(interface, ipversion, ipaddress, status);
                 }
 
-                void onRouteChange(const string interface, const string ipversion, const string ipaddress, const string gateway, const string primarydns) override
+                void onRouteChange(const string& interface, const string& ipversion, const string& ipaddress, const string& gateway, const string& primarydns) override
                 {
                     _parent.onRouteChange(interface, ipversion, ipaddress, gateway, primarydns);
                 }
 
-                void onInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string interface, const string reason) override
+                void onInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string& interface, const string& reason) override
                 {
                     _parent.onInternetStatusChange(prevState, currState, interface, reason);
                 }
 
-                void onAvailableSSIDs(const string jsonOfScanResults) override
+                void onAvailableSSIDs(const string& jsonOfScanResults) override
                 {
                     _parent.onAvailableSSIDs(jsonOfScanResults);
                 }
 
-                void onWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string ssid) override
+                void onWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string& ssid) override
                 {
                     _parent.onWiFiStateChange(state, ssid);
                 }
 
-                void onWiFiSignalQualityChange(const string ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality) override
+                void onWiFiSignalQualityChange(const string& ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality) override
                 {
                     _parent.onWiFiSignalQualityChange(ssid, strength, noise, snr, quality);
                 }
@@ -263,14 +263,14 @@ namespace WPEFramework
             uint32_t GetWiFiSignalQuality(const JsonObject& parameters, JsonObject& response);
             uint32_t GetSupportedSecurityModes(const JsonObject& parameters, JsonObject& response);
 
-            void onInterfaceStateChange(const Exchange::INetworkManager::InterfaceState state, const string interface);
-            void onActiveInterfaceChange(const string prevActiveInterface, const string currentActiveinterface);
-            void onIPAddressChange(const string interface, const string ipversion, const string ipaddress, const Exchange::INetworkManager::IPStatus status);
-            void onRouteChange(const string interface, const string ipversion, const string ipaddress, const string gateway, const string primarydns);
-            void onInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string interface, const string reason);
-            void onAvailableSSIDs(const string jsonOfScanResults);
-            void onWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string ssid);
-            void onWiFiSignalQualityChange(const string ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality);
+            void onInterfaceStateChange(const Exchange::INetworkManager::InterfaceState state, const string& interface);
+            void onActiveInterfaceChange(const string& prevActiveInterface, const string& currentActiveinterface);
+            void onIPAddressChange(const string& interface, const string& ipversion, const string& ipaddress, const Exchange::INetworkManager::IPStatus status);
+            void onRouteChange(const string& interface, const string& ipversion, const string& ipaddress, const string& gateway, const string& primarydns);
+            void onInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string& interface, const string& reason);
+            void onAvailableSSIDs(const string& jsonOfScanResults);
+            void onWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string& ssid);
+            void onWiFiSignalQualityChange(const string& ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality);
 
         private:
             uint32_t _connectionId;

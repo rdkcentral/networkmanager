@@ -42,7 +42,7 @@ namespace WPEFramework
         {
             NMLOG_INFO("calling 'ReportInterfaceStateChange' cb");
         }
-        void NetworkManagerImplementation::ReportActiveInterfaceChange(const string prevActiveInterface, const string currentActiveinterface)
+        void NetworkManagerImplementation::ReportActiveInterfaceChange(const string& prevActiveInterface, const string currentActiveinterface)
         {
             NMLOG_INFO("calling 'ReportActiveInterfaceChange' cb");
         }
@@ -50,7 +50,7 @@ namespace WPEFramework
         {
             NMLOG_INFO("calling 'ReportIPAddressChange' cb");
         }
-        void NetworkManagerImplementation::ReportInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string interface, const string& reason)
+        void NetworkManagerImplementation::ReportInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string& interface, const string& reason)
         {
             NMLOG_INFO("calling 'ReportInternetStatusChange' cb");
         }
@@ -58,11 +58,11 @@ namespace WPEFramework
         {
             NMLOG_INFO("calling 'ReportAvailableSSIDs' cb");
         }
-        void NetworkManagerImplementation::ReportWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string ssid)
+        void NetworkManagerImplementation::ReportWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string& ssid)
         {
             NMLOG_INFO("calling 'ReportWiFiStateChange' cb");
         }
-        void NetworkManagerImplementation::ReportWiFiSignalQualityChange(const string ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
+        void NetworkManagerImplementation::ReportWiFiSignalQualityChange(const string& ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
         {
             NMLOG_INFO("calling 'ReportWiFiSignalQualityChange' cb");
         }
