@@ -1,4 +1,4 @@
-name: gdbus_proxy_l1_tests
+name: L1-tests
 
 on:
   push:
