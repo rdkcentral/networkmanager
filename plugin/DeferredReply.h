@@ -37,6 +37,9 @@
 // PendingReply or Close()/Drain() reaches the Entry first (under Registry::_lock) sends the answer and removes
 // the Entry; the others find it gone and do nothing.
 //
+// Respond()/Fail() answer at once but return only after start() has returned (see StartGate): a COM-RPC
+// callback's Completed() must not return before the call that passed the callback has returned.
+//
 // This is the only place that depends on Thunder's deferred-reply conventions; porting to another Thunder
 // release or to CallbackFunction registration should only need changes here. Depends on nothing but Thunder
 // and the including plugin's Module.h.
@@ -48,6 +51,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 // Debug log hook: the plugin's Module.h may route it to the plugin's logger; otherwise nothing is logged.
 #ifndef DEFERRED_REPLY_DEBUG
@@ -76,6 +80,53 @@ namespace WPEFramework
 
             class Registry;
 
+            // Opens when Registry::Invoke()'s start() returns, i.e. when the COM-RPC call that handed a callback
+            // to the implementation (e.g. PingAsync) has returned in this process.
+            //
+            // Why completions wait for it (RDKEMW-30592): the implementation's reference to the callback is
+            // added on this side only when that call returns (Thunder R4 applies the cached AddRef in the
+            // proxy, after the reply arrives). The implementation calls Completed() and then Release() on
+            // another thread, and Thunder runs each incoming call on any free WPEFramework thread. If
+            // Completed() returned while the call's reply was still waiting to be processed, that Release()
+            // could arrive first, drop the starter's own reference and destroy the callback; the pending AddRef
+            // then touches freed memory and WPEFramework crashes. Holding Completed() until start() has
+            // returned makes the Release() follow the AddRef.
+            class StartGate
+            {
+            public:
+                StartGate() : _starter(std::this_thread::get_id()) {}
+                StartGate(const StartGate&) = delete;
+                StartGate& operator=(const StartGate&) = delete;
+
+                void Open()
+                {
+                    {
+                        std::lock_guard<std::mutex> guard(_lock);
+                        _open = true;
+                    }
+                    _opened.notify_all();
+                }
+
+                // Returns whether it had to wait. Never waits on the starting thread itself: a completion
+                // delivered from inside start() cannot wait for start() to return.
+                bool Wait()
+                {
+                    if (std::this_thread::get_id() == _starter)
+                        return false;
+                    std::unique_lock<std::mutex> guard(_lock);
+                    if (_open)
+                        return false;
+                    _opened.wait(guard, [this] { return _open; });
+                    return true;
+                }
+
+            private:
+                std::mutex _lock;
+                std::condition_variable _opened;
+                bool _open = false;
+                const std::thread::id _starter;
+            };
+
             // The right and the duty to answer one deferred request. Move-only; answers at most once.
             // Destroying it unanswered abandons the request, which is then answered as failed with
             // ERROR_UNAVAILABLE.
@@ -86,7 +137,8 @@ namespace WPEFramework
             {
             public:
                 PendingReply() = default;
-                PendingReply(PendingReply&& other) noexcept : _registry(std::move(other._registry)), _id(other._id) {}
+                PendingReply(PendingReply&& other) noexcept
+                    : _registry(std::move(other._registry)), _id(other._id), _started(std::move(other._started)) {}
                 PendingReply& operator=(PendingReply&& other) noexcept
                 {
                     if (this != &other)
@@ -94,6 +146,7 @@ namespace WPEFramework
                         Abandon();   // the request this object held so far is given up, not leaked
                         _registry = std::move(other._registry);
                         _id = other._id;
+                        _started = std::move(other._started);
                     }
                     return *this;
                 }
@@ -106,19 +159,23 @@ namespace WPEFramework
                 Core::IUnknown* Plugin() const;
 
                 // Answers with ERROR_NONE and result as the JSON-RPC result.
+                // Both answer at once, but return only after the request's start() has returned (see StartGate).
                 void Respond(const string& result);
                 // Answers through the request's FailureShaper.
                 void Fail(const uint32_t error);
 
             private:
                 friend class Registry;
-                PendingReply(const std::shared_ptr<Registry>& registry, const uint64_t id)
-                    : _registry(registry), _id(id) {}
+                PendingReply(const std::shared_ptr<Registry>& registry, const uint64_t id,
+                             const std::shared_ptr<StartGate>& started)
+                    : _registry(registry), _id(id), _started(started) {}
                 void Abandon();
+                void WaitUntilStarted();
 
                 // Holds the Registry alive: a late completion after the plugin dropped its Registry still finds it.
                 std::shared_ptr<Registry> _registry;   // nullptr once answered (or never set)
                 uint64_t _id = 0;                      // the Entry in _registry
+                std::shared_ptr<StartGate> _started;   // opened when Invoke()'s start() returns
             };
 
             // Base for a COM-RPC callback object that completes one deferred request: the derived class
@@ -177,6 +234,7 @@ namespace WPEFramework
             {
             public:
                 // Hands the reply to whatever completes the request; returns the error code of starting it.
+                // Completions are held until it returns, so it must not wait for one (see StartGate).
                 using Starter = std::function<uint32_t(PendingReply&& reply)>;
 
                 explicit Registry(PluginHost::JSONRPC& owner) : _owner(&owner), _plugin(owner) {}
@@ -216,10 +274,12 @@ namespace WPEFramework
                                                                                       : "reply later")));
 
                     uint32_t rc;
+                    const std::shared_ptr<StartGate> started = std::make_shared<StartGate>();
                     {
-                        PendingReply pending(keepAlive, id);
+                        PendingReply pending(keepAlive, id, started);
                         rc = start(std::move(pending));
                     }   // A reply the starter did not keep is abandoned here, inside the start window.
+                    started->Open();   // The call that passed the reply on has returned: completions may return.
 
                     std::unique_lock<std::mutex> guard(_lock);
                     auto it = _pending.find(id);
@@ -453,6 +513,7 @@ namespace WPEFramework
                 {
                     const std::shared_ptr<Registry> registry = std::move(_registry);
                     registry->Respond(_id, result);
+                    WaitUntilStarted();
                 }
             }
 
@@ -462,15 +523,29 @@ namespace WPEFramework
                 {
                     const std::shared_ptr<Registry> registry = std::move(_registry);
                     registry->Fail(_id, error);
+                    WaitUntilStarted();
                 }
             }
 
+            // Never waits: it runs when the last reference to a callback is released, possibly inside Thunder's
+            // COM-RPC administration (with its lock held), which the starter needs to return.
             inline void PendingReply::Abandon()
             {
                 if (_registry != nullptr)
                 {
                     const std::shared_ptr<Registry> registry = std::move(_registry);
                     registry->Abandon(_id);
+                }
+            }
+
+            inline void PendingReply::WaitUntilStarted()
+            {
+                if (_started != nullptr)
+                {
+                    const std::shared_ptr<StartGate> started = std::move(_started);
+                    if (started->Wait())
+                        DEFERRED_REPLY_DEBUG("Entry %llu answered before its start returned; waited for the start",
+                                             static_cast<unsigned long long>(_id));
                 }
             }
         }

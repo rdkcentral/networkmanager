@@ -321,6 +321,10 @@ namespace WPEFramework
             // Ping/Trace may be called. An in-process callback must also not release the last reference to
             // this INetworkManager from Completed() or Release(): the implementation would be destroyed on the
             // thread that is delivering the result.
+            // A COM-RPC caller's Completed() must not return before that caller's own PingAsync/TraceAsync call
+            // has returned (it can arrive first). The implementation calls Release() right after Completed(),
+            // while Thunder R4 adds the implementation's reference on the caller's side only when PingAsync
+            // returns; a Release() that overtakes it destroys the callback too early and crashes the caller.
 
             // Receives the result of one PingAsync request.
             struct EXTERNAL IPingCallback : virtual public Core::IUnknown
