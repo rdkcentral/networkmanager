@@ -23,7 +23,6 @@
 #include "NetworkManagerDiagnosticsReply.h"
 
 #include <chrono>
-#include <utility>
 
 #define LOG_INPARAM() { string json; parameters.ToString(json); NMLOG_INFO("params=%s", json.c_str() ); }
 #define LOG_OUTPARAM() { string json; response.ToString(json); NMLOG_INFO("response=%s", json.c_str() ); }
@@ -548,8 +547,8 @@ namespace WPEFramework
                 response["ipaddress"] = ipaddress;
                 response["ipversion"] = ipversion;
 
-                m_publicIPAddress = std::move(ipaddress);
-                m_publicIPAddressType = std::move(ipversion);
+                m_publicIPAddress = ipaddress;
+                m_publicIPAddressType = ipversion;
                 if (!m_publicIPAddress.empty())
                 {
                     PublishToThunderAboutInternet();
@@ -1116,7 +1115,7 @@ namespace WPEFramework
             returnJson(rc);
         }
 
-        void NetworkManager::onInterfaceStateChange(const Exchange::INetworkManager::InterfaceState state, const string& interface)
+        void NetworkManager::onInterfaceStateChange(const Exchange::INetworkManager::InterfaceState state, const string interface)
         {
             Core::JSON::EnumType<Exchange::INetworkManager::InterfaceState> iState{state};
             JsonObject parameters;
@@ -1128,7 +1127,7 @@ namespace WPEFramework
             Notify(_T("onInterfaceStateChange"), parameters);
         }
 
-        void NetworkManager::onActiveInterfaceChange(const string& prevActiveInterface, const string& currentActiveinterface)
+        void NetworkManager::onActiveInterfaceChange(const string prevActiveInterface, const string currentActiveinterface)
         {
             JsonObject parameters;
             parameters["prevActiveInterface"] = prevActiveInterface;
@@ -1138,7 +1137,7 @@ namespace WPEFramework
             Notify(_T("onActiveInterfaceChange"), parameters);
         }
 
-        void NetworkManager::onIPAddressChange(const string& interface, const string& ipversion, const string& ipaddress, const Exchange::INetworkManager::IPStatus status)
+        void NetworkManager::onIPAddressChange(const string interface, const string ipversion, const string ipaddress, const Exchange::INetworkManager::IPStatus status)
         {
             Core::JSON::EnumType<Exchange::INetworkManager::IPStatus> iStatus{status};
             JsonObject parameters;
@@ -1151,7 +1150,7 @@ namespace WPEFramework
             Notify(_T("onIPAddressChange"), parameters);
         }
 
-        void NetworkManager::onRouteChange(const string& interface, const string& ipversion, const string& ipaddress, const string& gateway, const string& primarydns)
+        void NetworkManager::onRouteChange(const string interface, const string ipversion, const string ipaddress, const string gateway, const string primarydns)
         {
             JsonObject parameters;
             parameters["interface"]  = interface;
@@ -1164,7 +1163,7 @@ namespace WPEFramework
             Notify(_T("onRouteChange"), parameters);
         }
 
-        void NetworkManager::onInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string& interface, const string& reason)
+        void NetworkManager::onInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string interface, const string reason)
         {
             JsonObject parameters;
             Core::JSON::EnumType<Exchange::INetworkManager::InternetStatus> prevStatus(prevState);
@@ -1189,7 +1188,7 @@ namespace WPEFramework
             }
         }
 
-        void NetworkManager::onAvailableSSIDs(const string& jsonOfScanResults)
+        void NetworkManager::onAvailableSSIDs(const string jsonOfScanResults)
         {
             JsonObject parameters;
             JsonArray scanResults;
@@ -1200,7 +1199,7 @@ namespace WPEFramework
             Notify(_T("onAvailableSSIDs"), parameters);
         }
 
-        void NetworkManager::onWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string& ssid)
+        void NetworkManager::onWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string ssid)
         {
             JsonObject parameters;
             Core::JSON::EnumType<Exchange::INetworkManager::WiFiState> iState{state};
@@ -1212,7 +1211,7 @@ namespace WPEFramework
             Notify(_T("onWiFiStateChange"), parameters);
         }
 
-        void NetworkManager::onWiFiSignalQualityChange(const string& ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
+        void NetworkManager::onWiFiSignalQualityChange(const string ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
         {
             Core::JSON::EnumType<Exchange::INetworkManager::WiFiSignalQuality> iquality(quality);
             JsonObject parameters;

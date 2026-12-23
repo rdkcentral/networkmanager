@@ -45,8 +45,8 @@ class InternetStatusNotificationProbe : public Exchange::INetworkManager::INotif
 public:
     void onInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState,
                                 const Exchange::INetworkManager::InternetStatus currState,
-                                const string& interface,
-                                const string& reason) override
+                                const string interface,
+                                const string reason) override
     {
         std::lock_guard<std::mutex> lock(mutex);
         ++count;

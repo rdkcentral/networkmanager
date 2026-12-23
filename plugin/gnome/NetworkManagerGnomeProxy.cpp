@@ -23,7 +23,6 @@
 #include <fstream>
 #include <sstream>
 #include <chrono>
-#include <utility>
 using namespace WPEFramework;
 using namespace WPEFramework::Plugin;
 using namespace std;
@@ -368,7 +367,7 @@ namespace WPEFramework
                 interface.enabled   = GnomeNetworkManagerEvents::isInterfaceStateEnabled(info.state);
                 interface.connected = GnomeNetworkManagerEvents::isInterfaceStateConnected(info.state);
 
-                interfaceList.push_back(std::move(interface));
+                interfaceList.push_back(interface);
             }
 
             using Implementation = RPC::IteratorType<Exchange::INetworkManager::IInterfaceDetailsIterator>;
@@ -591,9 +590,9 @@ namespace WPEFramework
                 if(enabled && interface == nmUtils::wlanIface() && _instance != NULL)
                 {
                     sleep(1); // wait for 1 sec to change the device state
-                    string lastConnectedSSID = getLastConnectedSSID();
+                    const string lastConnectedSSID = getLastConnectedSSID();
                     NMLOG_INFO("Activating connection '%s' ...", lastConnectedSSID.c_str());
-                    wifi->activateKnownConnection(nmUtils::wlanIface(), std::move(lastConnectedSSID));
+                    wifi->activateKnownConnection(nmUtils::wlanIface(), lastConnectedSSID);
                 }
             }
 
@@ -668,7 +667,7 @@ namespace WPEFramework
             {
                 NMLOG_DEBUG("no %s address on %s", family.c_str(), interface.c_str());
             }
-            result.ipversion = std::move(family);
+            result.ipversion = family;
 
             return Core::ERROR_NONE;
         }
@@ -743,7 +742,7 @@ namespace WPEFramework
             m_filterSsidslist.clear();
             m_filterFrequencies.clear();
             m_filterSsidslist = filteredSsids;
-            m_filterFrequencies = std::move(filteredFrequencies);
+            m_filterFrequencies = filteredFrequencies;
             m_filterVectorsLock.Unlock();
 
             nmEvent->setwifiScanOptions(true);

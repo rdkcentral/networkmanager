@@ -419,14 +419,14 @@ namespace WPEFramework
             }
 
             // Copy SSID
-            snprintf(setParam.wifiCredentials.cSSID, sizeof(setParam.wifiCredentials.cSSID), "%s", ssid.c_str());
+            strncpy(setParam.wifiCredentials.cSSID, ssid.c_str(), sizeof(setParam.wifiCredentials.cSSID));
 
             // Copy passphrase - only if not empty
             if (!passphrase.empty()) {
-                snprintf(setParam.wifiCredentials.cPassword, sizeof(setParam.wifiCredentials.cPassword), "%s", passphrase.c_str());
+                strncpy(setParam.wifiCredentials.cPassword, passphrase.c_str(), sizeof(setParam.wifiCredentials.cPassword));
                 NMLOG_DEBUG("WiFi passphrase set for MfrMgr save");
             } else {
-                setParam.wifiCredentials.cPassword[0] = '\0'; // Ensure empty string
+                param.wifiCredentials.cPassword[0] = '\0'; // Ensure empty string
                 NMLOG_DEBUG("Empty passphrase - setting empty string in MfrMgr");
             }
 

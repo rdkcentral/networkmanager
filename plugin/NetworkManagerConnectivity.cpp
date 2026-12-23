@@ -23,7 +23,6 @@
 #include <stdbool.h>
 #include <thread>
 #include <algorithm>
-#include <utility>
 
 #include "NetworkManagerImplementation.h"
 #include "NetworkManagerConnectivity.h"
@@ -279,7 +278,7 @@ namespace WPEFramework
             return;
         }
 
-        internetSate = checkCurlResponse(endpoints, timeout_ms, headReq, ipversion, std::move(interface));
+        internetSate = checkCurlResponse(endpoints, timeout_ms, headReq, ipversion, interface);
     }
 
     static bool curlVerboseEnabled() {
@@ -746,7 +745,7 @@ namespace WPEFramework
                     if(m_InternetState != INTERNET_FULLY_CONNECTED)
                     {
                         TestConnectivity testInternet(m_endpoint(), NMCONNECTIVITY_CURL_REQUEST_TIMEOUT_MS,
-                                NMCONNECTIVITY_CURL_HEAD_REQUEST, 2, std::move(defaultIface)); // check both IP versions
+                                NMCONNECTIVITY_CURL_HEAD_REQUEST, 2, defaultIface); // check both IP versions
                         currentInternetState = testInternet.getInternetState();
 
                         if (currentInternetState == INTERNET_CAPTIVE_PORTAL) // if captive portal found copy the URL
