@@ -24,8 +24,10 @@
 // A handler creates one adapter per request around the request's PendingReply and passes it to PingAsync/TraceAsync.
 // The implementation calls Completed() over COM-RPC (on a WPEFramework COM-RPC thread) when the result is ready; the
 // adapter turns the typed result into the JSON-RPC result and answers. It must return promptly and never wait for
-// another Ping/Trace (see the callback contract in INetworkManager.h). If the implementation releases the adapter
-// without calling Completed() (it stopped, or its process died), the PendingReply answers ERROR_UNAVAILABLE.
+// another Ping/Trace (see the callback contract in INetworkManager.h). It only waits, inside Respond()/Fail(), until
+// the handler's own PingAsync/TraceAsync call has returned (DeferredReply::StartGate). If the implementation releases
+// the adapter without calling Completed() (it stopped, or its process died), the PendingReply answers
+// ERROR_UNAVAILABLE.
 
 #include "DeferredReply.h"
 #include "NetworkManagerDiagnosticsJson.h"

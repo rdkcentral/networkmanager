@@ -19,8 +19,11 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <condition_variable>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <thread>
 #include "ServiceMock.h"
 #include "FactoriesImplementation.h"
 #include "NetworkManagerLogger.h"
@@ -575,6 +578,57 @@ TEST_F(NetworkTest, doPing) {
     EXPECT_EQ("8.8.8.8", result["endpoint"].String());
     EXPECT_EQ(5, result["packetsReceived"].Number());
     EXPECT_EQ("16.702", result["tripAvg"].String());
+
+    delete mockNetworkManager;
+}
+
+// RDKEMW-30592: Thunder adds the implementation's reference to the callback on this side only when PingAsync
+// returns, while the implementation calls Completed() and then Release() on its own thread. If Completed()
+// returned before PingAsync did, that Release() could arrive first and destroy the callback, and the AddRef
+// applied when PingAsync returns would then touch freed memory (the WPEFramework crash). The mock models that
+// order: the implementation thread releases only after the AddRef and records whether it got there first.
+TEST_F(NetworkTest, doPingCompletionDoesNotReturnBeforePingAsyncReturns) {
+    MockINetworkManager* mockNetworkManager = new MockINetworkManager();
+
+    EXPECT_CALL(*m_service, QueryInterfaceByCallsign(::testing::_, ::testing::_))
+        .WillOnce(::testing::Return(static_cast<void*>(mockNetworkManager)));
+
+    std::mutex lock;
+    std::condition_variable changed;
+    bool completedReturned = false;
+    bool addRefApplied = false;
+    bool releaseOvertookAddRef = false;
+    std::thread implementation;
+
+    Exchange::INetworkManager::PingResult ping{};
+    ping.success = true;
+    EXPECT_CALL(*mockNetworkManager, PingAsync(::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::NotNull()))
+        .WillOnce(::testing::Invoke(
+            [&](const string, const string, const uint32_t, const uint16_t, const string, Exchange::INetworkManager::IPingCallback* callback) -> uint32_t {
+                implementation = std::thread([&, callback]() {
+                    callback->Completed(Core::ERROR_NONE, ping);
+                    std::unique_lock<std::mutex> guard(lock);
+                    completedReturned = true;
+                    releaseOvertookAddRef = !addRefApplied;
+                    changed.notify_all();
+                    changed.wait(guard, [&] { return addRefApplied; });
+                    guard.unlock();
+                    callback->Release();
+                });
+                // Processing of PingAsync's reply is delayed (as on the busy device): give Completed() time to return.
+                std::unique_lock<std::mutex> guard(lock);
+                changed.wait_for(guard, std::chrono::milliseconds(200), [&] { return completedReturned; });
+                callback->AddRef();
+                addRefApplied = true;
+                changed.notify_all();
+                return Core::ERROR_NONE;
+            }));
+
+    EXPECT_EQ(Core::ERROR_NONE, handler.Invoke(DirectCaller(), _T("ping"), _T("{\"endpoint\":\"10.0.0.1\",\"packets\":3}"), response));
+    implementation.join();
+
+    EXPECT_FALSE(releaseOvertookAddRef);
+    EXPECT_TRUE(Parse(response)["success"].Boolean());
 
     delete mockNetworkManager;
 }
