@@ -20,8 +20,10 @@
 #include "NetworkManager.h"
 #include "INetworkManager.h"
 #include "NetworkManagerJsonEnum.h"
+#include "NetworkManagerDiagnosticsReply.h"
 
 #include <chrono>
+#include <utility>
 
 #define LOG_INPARAM() { string json; parameters.ToString(json); NMLOG_INFO("params=%s", json.c_str() ); }
 #define LOG_OUTPARAM() { string json; response.ToString(json); NMLOG_INFO("response=%s", json.c_str() ); }
@@ -69,8 +71,10 @@ namespace WPEFramework
             Register("IsConnectedToInternet",             &NetworkManager::IsConnectedToInternet, this);
             Register("GetCaptivePortalURI",               &NetworkManager::GetCaptivePortalURI, this);
             Register("GetPublicIP",                       &NetworkManager::GetPublicIP, this);
-            Register("Ping",                              &NetworkManager::Ping, this);
-            Register("Trace",                             &NetworkManager::Trace, this);
+            Register("Ping", Core::JSONRPC::InvokeFunction(
+                [this](const Core::JSONRPC::Context& context, const string&, const string& parameters, string& response) { return Ping(context, parameters, response); }));
+            Register("Trace", Core::JSONRPC::InvokeFunction(
+                [this](const Core::JSONRPC::Context& context, const string&, const string& parameters, string& response) { return Trace(context, parameters, response); }));
             Register("SetHostname",                       &NetworkManager::SetHostname, this);
             Register("StartWiFiScan",                     &NetworkManager::StartWiFiScan, this);
             Register("StopWiFiScan",                      &NetworkManager::StopWiFiScan, this);
@@ -216,15 +220,18 @@ namespace WPEFramework
             LOG_INPARAM();
             uint32_t rc = Core::ERROR_GENERAL;
             string interface;
+            Exchange::INetworkManager::InterfaceType interfaceType = Exchange::INetworkManager::INTERFACE_TYPE_UNKNOWN;
 
             if (_networkManager)
-                rc = _networkManager->GetPrimaryInterface(interface);
+                rc = _networkManager->GetPrimaryInterface(interface, interfaceType);
             else
                 rc = Core::ERROR_UNAVAILABLE;
 
             if (Core::ERROR_NONE == rc)
             {
-                response["interface"] = interface;      
+                Core::JSON::EnumType<Exchange::INetworkManager::InterfaceType> type{interfaceType};
+                response["interface"] = interface;
+                response["type"] = type.Data();
             }
             returnJson(rc);
         }
@@ -541,8 +548,8 @@ namespace WPEFramework
                 response["ipaddress"] = ipaddress;
                 response["ipversion"] = ipversion;
 
-                m_publicIPAddress = ipaddress;
-                m_publicIPAddressType = ipversion;
+                m_publicIPAddress = std::move(ipaddress);
+                m_publicIPAddressType = std::move(ipversion);
                 if (!m_publicIPAddress.empty())
                 {
                     PublishToThunderAboutInternet();
@@ -571,75 +578,120 @@ namespace WPEFramework
             }
         }
 
-        uint32_t NetworkManager::Ping(const JsonObject& parameters, JsonObject& response)
+        // Failure replies; successful results are built by the Diagnostics::PingReply/TraceReply adapters.
+        // Ping and Trace reply later (see DeferredReply.h): the handler hands the request to the implementation's
+        // diagnostics engine and returns at once, without holding this WPEFramework thread or the implementation's
+        // COM-RPC dispatch thread while ping/traceroute runs. The result comes back through a Diagnostics::PingReply
+        // or TraceReply callback, which builds the JSON-RPC result; the failure shapers below build every error
+        // reply (start failure, timeout, implementation gone, plugin deactivated).
+
+        static uint32_t PingFailure(const uint32_t rc, string& reply)
         {
-            LOG_INPARAM();
-            string result{};
-            string endpoint{};
-            uint32_t rc = Core::ERROR_GENERAL;
-            if (parameters.HasLabel("endpoint"))
-            {
-                string guid{};
-                string ipversion{"IPv4"};
-                uint32_t noOfRequest = 1;
-                uint16_t timeOutInSeconds = 1;
-
-                endpoint = parameters["endpoint"].String();
-
-                if (parameters.HasLabel("ipversion"))
-                    ipversion = parameters["ipversion"].String();
-
-                if (parameters.HasLabel("count"))
-                    noOfRequest  = parameters["count"].Number();
-
-                if (parameters.HasLabel("timeout"))
-                    timeOutInSeconds  = parameters["timeout"].Number();
-
-                if (parameters.HasLabel("guid"))
-                    guid = parameters["guid"].String();
-
-                if (_networkManager)
-                    rc = _networkManager->Ping(ipversion, endpoint, noOfRequest, timeOutInSeconds, guid, result);
-                else
-                    rc = Core::ERROR_UNAVAILABLE;
-            }
-
-            if (Core::ERROR_NONE == rc)
-            {
-                JsonObject reply;
-                reply.FromString(result);
-                response = reply;
-            }
+            JsonObject response;
             LOG_OUTPARAM();
+            reply.clear();
             return rc;
         }
 
-        uint32_t NetworkManager::Trace(const JsonObject& parameters, JsonObject& response)
+        static uint32_t TraceFailure(const uint32_t rc, string& reply)
         {
-            LOG_INPARAM();
-            uint32_t rc = Core::ERROR_GENERAL;
-            string result{};
-        
-            if (parameters.HasLabel("endpoint"))
+            JsonObject response;
+            response["success"] = false;
+            LOG_OUTPARAM();
+            // Queue full: a JSON-RPC error lets callers tell overload apart from a failed trace and retry.
+            if (Core::ERROR_INPROGRESS == rc)
             {
-                const string ipversion      = parameters["ipversion"].String();
-                const string endpoint       = parameters["endpoint"].String();
-                const uint32_t noOfRequest  = parameters["packets"].Number();
-                const string guid           = parameters["guid"].String();
-
-                if (_networkManager)
-                    rc = _networkManager->Trace(ipversion, endpoint, noOfRequest, guid, result);
-                else
-                    rc = Core::ERROR_UNAVAILABLE;
-
-                if (Core::ERROR_NONE == rc)
-                {
-                    JsonObject reply;
-                    reply.FromString(result);
-                    response = reply;
-                }
+                reply.clear();
+                return rc;
             }
-            returnJson(rc);
+            response.ToString(reply);
+            return Core::ERROR_NONE;
+        }
+
+        static void LogPingResult(JsonObject& response)
+        {
+            LOG_OUTPARAM();
+        }
+
+        static void AddTraceSuccess(JsonObject& response)
+        {
+            response["success"] = true;
+            LOG_OUTPARAM();
+        }
+
+        uint32_t NetworkManager::Ping(const Core::JSONRPC::Context& context, const string& params, string& result)
+        {
+            JsonObject parameters;
+            parameters.FromString(params);
+            LOG_INPARAM();
+            if (!parameters.HasLabel("endpoint"))
+                return PingFailure(Core::ERROR_GENERAL, result);
+            if (_networkManager == nullptr)
+                return PingFailure(Core::ERROR_UNAVAILABLE, result);
+
+            string guid{};
+            string ipversion{"IPv4"};
+            uint32_t noOfRequest = 1;
+            uint16_t timeOutInSeconds = 1;
+            const string endpoint = parameters["endpoint"].String();
+
+            if (parameters.HasLabel("ipversion"))
+                ipversion = parameters["ipversion"].String();
+
+            if (parameters.HasLabel("count"))
+                noOfRequest  = parameters["count"].Number();
+
+            if (parameters.HasLabel("timeout"))
+                timeOutInSeconds  = parameters["timeout"].Number();
+
+            if (parameters.HasLabel("guid"))
+                guid = parameters["guid"].String();
+
+            NMLOG_DEBUG("Ping from channel %u id %u, guid '%s'", context.ChannelId(), context.Sequence(),
+                        guid.c_str());
+            // The starter runs inside Invoke(): it wraps the pending reply in a callback object, hands that to the
+            // implementation and drops its own reference, so from then on only the implementation holds it.
+            return _deferredReplies->Invoke(context,
+                [&](DeferredReply::PendingReply&& reply) {
+                    using Callback = Exchange::INetworkManager::IPingCallback;
+                    Callback* callback = Core::Service<Diagnostics::PingReply>::Create<Callback>(
+                        std::move(reply), endpoint, LogPingResult);
+                    const uint32_t rc = _networkManager->PingAsync(ipversion, endpoint, noOfRequest,
+                                                                   timeOutInSeconds, guid, callback);
+                    callback->Release();
+                    return rc;
+                },
+                PingFailure, result);
+        }
+
+        uint32_t NetworkManager::Trace(const Core::JSONRPC::Context& context, const string& params, string& result)
+        {
+            JsonObject parameters;
+            parameters.FromString(params);
+            LOG_INPARAM();
+            if (!parameters.HasLabel("endpoint"))
+                return TraceFailure(Core::ERROR_GENERAL, result);
+            if (_networkManager == nullptr)
+                return TraceFailure(Core::ERROR_UNAVAILABLE, result);
+
+            const string ipversion      = parameters["ipversion"].String();
+            const string endpoint       = parameters["endpoint"].String();
+            const uint32_t noOfRequest  = parameters["packets"].Number();
+            const string guid           = parameters["guid"].String();
+
+            NMLOG_DEBUG("Trace from channel %u id %u, guid '%s'", context.ChannelId(), context.Sequence(),
+                        guid.c_str());
+            // Same flow as Ping.
+            return _deferredReplies->Invoke(context,
+                [&](DeferredReply::PendingReply&& reply) {
+                    using Callback = Exchange::INetworkManager::ITraceCallback;
+                    Callback* callback = Core::Service<Diagnostics::TraceReply>::Create<Callback>(
+                        std::move(reply), endpoint, AddTraceSuccess);
+                    const uint32_t rc = _networkManager->TraceAsync(ipversion, endpoint, noOfRequest, guid, callback);
+                    callback->Release();
+                    return rc;
+                },
+                TraceFailure, result);
         }
 
         uint32_t NetworkManager::SetHostname (const JsonObject& parameters, JsonObject& response)
@@ -1064,7 +1116,7 @@ namespace WPEFramework
             returnJson(rc);
         }
 
-        void NetworkManager::onInterfaceStateChange(const Exchange::INetworkManager::InterfaceState state, const string interface)
+        void NetworkManager::onInterfaceStateChange(const Exchange::INetworkManager::InterfaceState state, const string& interface)
         {
             Core::JSON::EnumType<Exchange::INetworkManager::InterfaceState> iState{state};
             JsonObject parameters;
@@ -1076,7 +1128,7 @@ namespace WPEFramework
             Notify(_T("onInterfaceStateChange"), parameters);
         }
 
-        void NetworkManager::onActiveInterfaceChange(const string prevActiveInterface, const string currentActiveinterface)
+        void NetworkManager::onActiveInterfaceChange(const string& prevActiveInterface, const string& currentActiveinterface)
         {
             JsonObject parameters;
             parameters["prevActiveInterface"] = prevActiveInterface;
@@ -1086,7 +1138,7 @@ namespace WPEFramework
             Notify(_T("onActiveInterfaceChange"), parameters);
         }
 
-        void NetworkManager::onIPAddressChange(const string interface, const string ipversion, const string ipaddress, const Exchange::INetworkManager::IPStatus status)
+        void NetworkManager::onIPAddressChange(const string& interface, const string& ipversion, const string& ipaddress, const Exchange::INetworkManager::IPStatus status)
         {
             Core::JSON::EnumType<Exchange::INetworkManager::IPStatus> iStatus{status};
             JsonObject parameters;
@@ -1099,7 +1151,7 @@ namespace WPEFramework
             Notify(_T("onIPAddressChange"), parameters);
         }
 
-        void NetworkManager::onRouteChange(const string interface, const string ipversion, const string ipaddress, const string gateway, const string primarydns)
+        void NetworkManager::onRouteChange(const string& interface, const string& ipversion, const string& ipaddress, const string& gateway, const string& primarydns)
         {
             JsonObject parameters;
             parameters["interface"]  = interface;
@@ -1112,7 +1164,7 @@ namespace WPEFramework
             Notify(_T("onRouteChange"), parameters);
         }
 
-        void NetworkManager::onInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string interface, const string reason)
+        void NetworkManager::onInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string& interface, const string& reason)
         {
             JsonObject parameters;
             Core::JSON::EnumType<Exchange::INetworkManager::InternetStatus> prevStatus(prevState);
@@ -1137,7 +1189,7 @@ namespace WPEFramework
             }
         }
 
-        void NetworkManager::onAvailableSSIDs(const string jsonOfScanResults)
+        void NetworkManager::onAvailableSSIDs(const string& jsonOfScanResults)
         {
             JsonObject parameters;
             JsonArray scanResults;
@@ -1148,7 +1200,7 @@ namespace WPEFramework
             Notify(_T("onAvailableSSIDs"), parameters);
         }
 
-        void NetworkManager::onWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string ssid)
+        void NetworkManager::onWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string& ssid)
         {
             JsonObject parameters;
             Core::JSON::EnumType<Exchange::INetworkManager::WiFiState> iState{state};
@@ -1160,7 +1212,7 @@ namespace WPEFramework
             Notify(_T("onWiFiStateChange"), parameters);
         }
 
-        void NetworkManager::onWiFiSignalQualityChange(const string ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
+        void NetworkManager::onWiFiSignalQualityChange(const string& ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
         {
             Core::JSON::EnumType<Exchange::INetworkManager::WiFiSignalQuality> iquality(quality);
             JsonObject parameters;

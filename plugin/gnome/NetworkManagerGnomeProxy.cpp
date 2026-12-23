@@ -23,6 +23,7 @@
 #include <fstream>
 #include <sstream>
 #include <chrono>
+#include <utility>
 using namespace WPEFramework;
 using namespace WPEFramework::Plugin;
 using namespace std;
@@ -97,6 +98,137 @@ namespace WPEFramework
             return deviceState;
         }
 
+        static bool setHostname(NMConnection *connection, const std::string& hostname)
+        {
+            GError *error = NULL;
+            NMSettingIPConfig *sIPv4 = NULL;
+            NMSettingIPConfig *sIPv6 = NULL;
+            bool needChange = false;
+
+            if(connection == NULL) {
+                NMLOG_ERROR("Connection is NULL");
+                return false;
+            }
+
+            sIPv4 = nm_connection_get_setting_ip4_config(connection);
+            if (sIPv4) {
+                const char* existingHostname = nm_setting_ip_config_get_dhcp_hostname(sIPv4);
+                gboolean sendHostname = nm_setting_ip_config_get_dhcp_send_hostname(sIPv4);
+
+                if (!sendHostname || !existingHostname || hostname != existingHostname) {
+                    needChange = true;
+                }
+            }
+            else
+                needChange = true;
+
+            sIPv6 = nm_connection_get_setting_ip6_config(connection);
+            if (sIPv6) {
+                const char* existingHostname = nm_setting_ip_config_get_dhcp_hostname(sIPv6);
+                gboolean sendHostname = nm_setting_ip_config_get_dhcp_send_hostname(sIPv6);
+                
+                if (!sendHostname || !existingHostname || hostname != existingHostname) {
+                    needChange = true;
+                }
+            }
+            else
+                needChange = true;
+
+            if (!needChange) {
+                NMLOG_DEBUG("Hostname already set to '%s', no changes needed", hostname.c_str());
+                return true;
+            }
+
+            NMLOG_DEBUG("Setting hostname to '%s' for connection '%s'", hostname.c_str(), nm_connection_get_id(connection));
+
+            if (!sIPv4) {
+                sIPv4 = NM_SETTING_IP_CONFIG(nm_setting_ip4_config_new());
+                nm_connection_add_setting(connection, NM_SETTING(sIPv4));
+            }
+            g_object_set(sIPv4,
+                        NM_SETTING_IP_CONFIG_DHCP_HOSTNAME, hostname.c_str(),
+                        NM_SETTING_IP_CONFIG_DHCP_SEND_HOSTNAME, TRUE,
+                        NULL);
+
+            if (!sIPv6) {
+                sIPv6 = NM_SETTING_IP_CONFIG(nm_setting_ip6_config_new());
+                nm_connection_add_setting(connection, NM_SETTING(sIPv6));
+            }
+            g_object_set(sIPv6,
+                        NM_SETTING_IP_CONFIG_DHCP_HOSTNAME, hostname.c_str(),
+                        NM_SETTING_IP_CONFIG_DHCP_SEND_HOSTNAME, TRUE,
+                        NULL);
+
+            nm_remote_connection_commit_changes(NM_REMOTE_CONNECTION(connection), TRUE, NULL, &error);
+            if(error) {
+                NMLOG_ERROR("Failed to commit changes: %s", error->message);
+                g_error_free(error);
+                return false;
+            }
+
+            return true;
+        }
+
+        static bool modifyDefaultConnConfig(NMClient *client)
+        {
+            const GPtrArray *connections = NULL;
+            NMConnection *connection = NULL;
+            std::string hostname{};
+
+            if (client == nullptr) {
+                NMLOG_ERROR("NMClient is NULL");
+                return false;
+            }
+
+            // read persistent hostname if exist
+            if(!nmUtils::readPersistentHostname(hostname))
+            {
+                hostname = nmUtils::deviceHostname(); // default hostname as default hostname
+            }
+
+            // Validate hostname is non-empty regardless of source (persistent or default)
+            if(hostname.empty())
+            {
+                NMLOG_WARNING("Hostname is empty. No modification will be made to NM connections.");
+                return false;
+            }
+
+            connections = nm_client_get_connections(client);
+            if (connections == NULL || connections->len == 0) {
+                NMLOG_ERROR("Could not get nm connections");
+                return false;
+            }
+
+            for (uint32_t i = 0; i < connections->len; i++)
+            {
+                connection = NM_CONNECTION(connections->pdata[i]);
+                if(connection == NULL)
+                {
+                    NMLOG_ERROR("Connection at index %d is NULL", i);
+                    continue;
+                }
+
+                const char *iface = nm_connection_get_interface_name(connection);
+                if(!iface)
+                {
+                    NMLOG_WARNING("Failed to get connection interface name !");
+                    continue;
+                }
+
+                std::string interface = iface;
+                if(interface != nmUtils::ethIface() && interface != nmUtils::wlanIface()) {
+                    NMLOG_DEBUG("Skipping non-ethernet/wifi connection type: %s", interface.c_str());
+                    continue;
+                }
+
+                if(!setHostname(connection, hostname)) {
+                    NMLOG_WARNING("Failed to set hostname for connection at index %d", i);
+                }
+            }
+
+            return true;
+        }
+
         /* @brief Set the dhcp hostname */
         uint32_t NetworkManagerImplementation::SetHostname(const string& hostname /* @in */)
         {
@@ -110,9 +242,6 @@ namespace WPEFramework
                 NMLOG_ERROR("Invalid hostname length: %zu", hostname.length());
                 return Core::ERROR_BAD_REQUEST;
             }
-
-            // Held across profile commits and persistence so automatic hostname sync cannot interleave.
-            std::lock_guard<std::mutex> hostnameLock(hostnameMutex);
 
             NMClient *client = createProxyClient(m_nmContext);
             if (client == nullptr) {
@@ -187,8 +316,26 @@ namespace WPEFramework
             // Create an isolated GMainContext for per-call NMClient creation.
             m_nmContext = g_main_context_new();
 
+            // Create a temporary client for one-time init work
+            NMClient *initClient = createProxyClient(m_nmContext);
+            if (initClient == NULL) {
+                NMLOG_FATAL("Error initializing NMClient during platform_init");
+                g_main_context_unref(m_nmContext);
+                m_nmContext = nullptr;
+                return;
+            }
+
             nmUtils::getDeviceProperties(); // get interface name form '/etc/device.proprties'
-            setDefaultInterface(nmUtils::wlanIface());
+            modifyDefaultConnConfig(initClient);
+            NMDeviceState ethState = ifaceState(initClient, nmUtils::ethIface());
+            if(ethState > NM_DEVICE_STATE_DISCONNECTED && ethState < NM_DEVICE_STATE_DEACTIVATING)
+                setDefaultInterface(nmUtils::ethIface());
+            else
+                setDefaultInterface(nmUtils::wlanIface());
+
+            NMLOG_INFO("default interface is %s",  getDefaultInterface().c_str());
+
+            deleteProxyClient(initClient);
 
             // getInitialConnectionState function not called here, as event monitor will report the initial state
             nmEvent = GnomeNetworkManagerEvents::getInstance();
@@ -221,7 +368,7 @@ namespace WPEFramework
                 interface.enabled   = GnomeNetworkManagerEvents::isInterfaceStateEnabled(info.state);
                 interface.connected = GnomeNetworkManagerEvents::isInterfaceStateConnected(info.state);
 
-                interfaceList.push_back(interface);
+                interfaceList.push_back(std::move(interface));
             }
 
             using Implementation = RPC::IteratorType<Exchange::INetworkManager::IInterfaceDetailsIterator>;
@@ -444,9 +591,9 @@ namespace WPEFramework
                 if(enabled && interface == nmUtils::wlanIface() && _instance != NULL)
                 {
                     sleep(1); // wait for 1 sec to change the device state
-                    const string lastConnectedSSID = getLastConnectedSSID();
+                    string lastConnectedSSID = getLastConnectedSSID();
                     NMLOG_INFO("Activating connection '%s' ...", lastConnectedSSID.c_str());
-                    wifi->activateKnownConnection(nmUtils::wlanIface(), lastConnectedSSID);
+                    wifi->activateKnownConnection(nmUtils::wlanIface(), std::move(lastConnectedSSID));
                 }
             }
 
@@ -488,7 +635,8 @@ namespace WPEFramework
 
             if(interface.empty())
             {
-                if(Core::ERROR_NONE != GetPrimaryInterface(interface))
+                InterfaceType primaryType = INTERFACE_TYPE_UNKNOWN;
+                if(Core::ERROR_NONE != GetPrimaryInterface(interface, primaryType))
                 {
                     NMLOG_WARNING("default interface get failed");
                     return Core::ERROR_NONE;
@@ -520,7 +668,7 @@ namespace WPEFramework
             {
                 NMLOG_DEBUG("no %s address on %s", family.c_str(), interface.c_str());
             }
-            result.ipversion = family;
+            result.ipversion = std::move(family);
 
             return Core::ERROR_NONE;
         }
@@ -595,7 +743,7 @@ namespace WPEFramework
             m_filterSsidslist.clear();
             m_filterFrequencies.clear();
             m_filterSsidslist = filteredSsids;
-            m_filterFrequencies = filteredFrequencies;
+            m_filterFrequencies = std::move(filteredFrequencies);
             m_filterVectorsLock.Unlock();
 
             nmEvent->setwifiScanOptions(true);
@@ -717,11 +865,59 @@ namespace WPEFramework
             return rc;
         }
 
+        /* Same filter as wifiManager::getWifiDevice(): absent, UNKNOWN, UNMANAGED and
+           UNAVAILABLE devices are treated as "no WiFi device". */
+        static bool isWifiDeviceUsable(const GnomeNetworkManagerEvents::WifiConnSnapshot& snapshot)
+        {
+            if (!snapshot.present)
+            {
+                NMLOG_ERROR("Wireless Device not found !");
+                return false;
+            }
+            switch (snapshot.state)
+            {
+                case NM_DEVICE_STATE_UNKNOWN:
+                case NM_DEVICE_STATE_UNMANAGED:
+                case NM_DEVICE_STATE_UNAVAILABLE:
+                    NMLOG_WARNING("wifi device state is not valid; state: (%d)", snapshot.state);
+                    return false;
+                default:
+                    return true;
+            }
+        }
+
         uint32_t NetworkManagerImplementation::GetConnectedSSID(WiFiSSIDInfo&  ssidInfo /* @out */)
         {
+            const auto tEntry = std::chrono::steady_clock::now();
             uint32_t rc = Core::ERROR_RPC_CALL_FAILED;
-            if(wifi->wifiConnectedSSIDInfo(ssidInfo))
+
+            /* Served from the event-maintained snapshot; no per-call NMClient. */
+            const GnomeNetworkManagerEvents::WifiConnSnapshot snapshot = GnomeNetworkManagerEvents::getWifiConnCache();
+            if (!isWifiDeviceUsable(snapshot))
+            {
+                NMLOG_FATAL("NMDeviceWifi * NULL !");
+            }
+            else if (snapshot.state >= NM_DEVICE_STATE_IP_CONFIG)
+            {
+                if (!snapshot.hasActiveAP)
+                {
+                    NMLOG_ERROR("NMAccessPoint = NULL !");
+                }
+                else
+                {
+                    NMLOG_DEBUG("active access point found !");
+                    ssidInfo = snapshot.ssidInfo;
+                    rc = Core::ERROR_NONE;
+                }
+            }
+            else
+            {
+                NMLOG_WARNING("no active access point!; wifi device state: (%d)", snapshot.state);
                 rc = Core::ERROR_NONE;
+            }
+
+            NMLOG_DEBUG("[PERF] GetConnectedSSID (impl) total %lld us",
+                       static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tEntry).count()));
             return rc;
         }
 
@@ -780,10 +976,47 @@ namespace WPEFramework
 
         uint32_t NetworkManagerImplementation::GetWifiState(WiFiState &state)
         {
-            uint32_t rc = Core::ERROR_GENERAL;
-            if(wifi->getWifiState(state))
-                rc = Core::ERROR_NONE;
-            return rc;
+            const auto tEntry = std::chrono::steady_clock::now();
+
+            /* Served from the event-maintained snapshot; no per-call NMClient. */
+            const GnomeNetworkManagerEvents::WifiConnSnapshot snapshot = GnomeNetworkManagerEvents::getWifiConnCache();
+            if (!isWifiDeviceUsable(snapshot))
+            {
+                NMLOG_WARNING("wifi state disabled !");
+                state = Exchange::INetworkManager::WiFiState::WIFI_STATE_DISABLED;
+            }
+            else
+            {
+                // Todo check NMDeviceStateReason for more information
+                switch(snapshot.state)
+                {
+                    case NM_DEVICE_STATE_ACTIVATED:
+                        state = Exchange::INetworkManager::WiFiState::WIFI_STATE_CONNECTED;
+                        break;
+                    case NM_DEVICE_STATE_PREPARE:
+                    case NM_DEVICE_STATE_CONFIG:
+                        state = Exchange::INetworkManager::WiFiState::WIFI_STATE_PAIRING;
+                        break;
+                    case NM_DEVICE_STATE_NEED_AUTH:
+                    case NM_DEVICE_STATE_IP_CONFIG:
+                    case NM_DEVICE_STATE_IP_CHECK:
+                    case NM_DEVICE_STATE_SECONDARIES:
+                        state = Exchange::INetworkManager::WiFiState::WIFI_STATE_CONNECTING;
+                        break;
+                    case NM_DEVICE_STATE_DEACTIVATING:
+                    case NM_DEVICE_STATE_DISCONNECTED:
+                    case NM_DEVICE_STATE_UNAVAILABLE:
+                        state = Exchange::INetworkManager::WiFiState::WIFI_STATE_DISCONNECTED;
+                        break;
+                    default:
+                        state = Exchange::INetworkManager::WiFiState::WIFI_STATE_DISABLED;
+                }
+                NMLOG_INFO("wifi state (%d) mapped state (%d) ", (int)snapshot.state, (int)state);
+            }
+
+            NMLOG_DEBUG("[PERF] GetWifiState (impl) total %lld us",
+                       static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tEntry).count()));
+            return Core::ERROR_NONE;
         }
 
         uint32_t NetworkManagerImplementation::StartWPS(const WiFiWPS& method /* @in */, const string& wps_pin /* @in */)

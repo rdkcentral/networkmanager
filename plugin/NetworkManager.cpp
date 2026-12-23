@@ -65,7 +65,6 @@ namespace WPEFramework
          */
         const string NetworkManager::Initialize(PluginHost::IShell *service)
         {
-            const auto tEntry = std::chrono::steady_clock::now();
             string message{};
             // Make sure everything is null as we expect
             ASSERT(_service == nullptr);
@@ -87,7 +86,7 @@ namespace WPEFramework
             // Ideally for large, complex plugins we would actually split the plugin into two libraries - a thin library that just calls
             // _service->Root to launch WPEProcess, and a larger library that is only ever run inside WPEProcess only (we do this for Cobalt and WebKitBrowser)
             _networkManager = service->Root<Exchange::INetworkManager>(_connectionId, 25000, _T("NetworkManagerImplementation"));
-            SYSLOG(Logging::Startup, (_T("[NWMGR] NetworkManager instance created, time %lld ms"), static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tEntry).count())));
+
             // Still running inside the main WPEFramework process - the child process will have now been spawned and registered if necessary
             if (_networkManager != nullptr)
             {
@@ -112,7 +111,7 @@ namespace WPEFramework
                         m_useConnectivityCheckMgr = (strcasecmp(rfcParam.value, "true") == 0);
                     }
 #endif
-                    SYSLOG(Logging::Startup, (_T("[NWMGR] Configuring successful, time %lld ms"), static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tEntry).count())));
+                    SYSLOG(Logging::Startup, (_T("Configuring successful")));
                 }
 
                 // Set the plugin log level
@@ -122,6 +121,8 @@ namespace WPEFramework
 
                 // Register all custom JSON-RPC methods
                 SYSLOG(Logging::Startup, (_T("Registering JSONRPC Methods")));
+                // Before the methods are registered: the Ping/Trace handlers use it.
+                _deferredReplies = std::make_shared<DeferredReply::Registry>(*this);
                 RegisterAllMethods();
 
 
@@ -141,7 +142,6 @@ namespace WPEFramework
                 message = _T("Failed to initialize NetworkManager");
             }
 
-            SYSLOG(Logging::Startup, (_T("[NWMGR] NetworkManager initialization time %lld ms"), static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tEntry).count())));
             // Success
             return message;
         }
@@ -159,6 +159,15 @@ namespace WPEFramework
             SYSLOG(Logging::Shutdown, (_T("Deinitializing NetworkManager")));
             if (_networkManager != nullptr)
             {
+                // Answer pending deferred callers before the JSON-RPC dispatcher is deactivated. Results that
+                // arrive later (the implementation is destroyed further down) are then dropped.
+                if (_deferredReplies)
+                {
+                    const size_t answered = _deferredReplies->Close(Core::ERROR_UNAVAILABLE);
+                    if (answered > 0)
+                        NMLOG_INFO("Answered %zu pending request(s) with ERROR_UNAVAILABLE", answered);
+                }
+
                 SYSLOG(Logging::Shutdown, (_T("Unregister Thunder Notifications for NetworkManager")));
                 _service->Unregister(&_notification);
 
@@ -198,6 +207,7 @@ namespace WPEFramework
             _service = nullptr;
             _networkManagerImpl = nullptr;
             _networkManager = nullptr;
+            _deferredReplies.reset();
         }
 
         string NetworkManager::Information() const
@@ -214,6 +224,14 @@ namespace WPEFramework
             if (connection->Id() == _connectionId)
             {
                 ASSERT(_service != nullptr);
+                // The implementation is gone, so pending Ping/Trace results will never come. COM-RPC normally
+                // released its callbacks already (which answers them); this catches anything left.
+                if (_deferredReplies)
+                {
+                    const size_t answered = _deferredReplies->Drain(Core::ERROR_UNAVAILABLE);
+                    if (answered > 0)
+                        NMLOG_INFO("Answered %zu pending request(s) with ERROR_UNAVAILABLE", answered);
+                }
                 Core::IWorkerPool::Instance().Submit(PluginHost::IShell::Job::Create(_service, PluginHost::IShell::DEACTIVATED, PluginHost::IShell::FAILURE));
             }
         }

@@ -22,7 +22,9 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#include <utility>
 #include "NetworkManagerImplementation.h"
+#include "NetworkManagerDiagnosticsJson.h"
 
 #ifdef USE_CONNECTIVITYCHECKMGR
 #include <strings.h>
@@ -51,7 +53,6 @@ namespace WPEFramework
 
         NetworkManagerImplementation::NetworkManagerImplementation()
         {
-            const auto tEntry = std::chrono::steady_clock::now();
             /* Initialize STUN Endpoints */
             m_stunEndpoint = "stun.l.google.com";
             m_stunPort = 19302;
@@ -71,24 +72,27 @@ namespace WPEFramework
 
             /* Initialize Network Manager */
             NetworkManagerLogger::Init();
-            SYSLOG(::WPEFramework::Logging::Startup, (_T("[NWMGR] NWMgrPlugin Out-Of-Process Instantiation; SHA: ") _T(EXPAND_AND_QUOTE(PLUGIN_BUILD_REFERENCE))));
+            SYSLOG(::WPEFramework::Logging::Startup, (_T("NWMgrPlugin Out-Of-Process Instantiation; SHA: ") _T(EXPAND_AND_QUOTE(PLUGIN_BUILD_REFERENCE))));
             m_processMonThread = std::thread(&NetworkManagerImplementation::processMonitor, this, NM_PROCESS_MONITOR_INTERVAL_SEC);
             
             /* Start dedicated event dispatch thread */
             m_eventThreadStop.store(false);
             m_eventThread = std::thread(&NetworkManagerImplementation::eventThreadFunction, this);
             NMLOG_INFO("Event dispatch thread started");
+
+            m_diagnostics.reset(new Diagnostics::Engine(std::make_shared<Diagnostics::ProcessRunner>()));
             
             #if USE_TELEMETRY
                 // Initialize Telemetry T2 for NwMgrPlugin
                 t2_init("NwMgrPlugin");
             #endif
-            NMLOG_INFO("NetworkManagerImplementation instance time %lld ms", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tEntry).count()));
         }
 
         NetworkManagerImplementation::~NetworkManagerImplementation()
         {
             NMLOG_INFO("NetworkManager Out-Of-Process Shutdown/Cleanup");
+            // Kills running ping/traceroute children and releases callbacks without calling Completed().
+            m_diagnostics.reset();
             m_powerClient.reset();
 #ifdef USE_CONNECTIVITYCHECKMGR
             if (connectivityClient) {
@@ -309,7 +313,7 @@ namespace WPEFramework
         }
 
         /* @brief Set STUN Endpoint to be used to identify Public IP */
-        uint32_t NetworkManagerImplementation::SetStunEndpoint (string const endpoint /* @in */, const uint32_t port /* @in */, const uint32_t bindTimeout /* @in */, const uint32_t cacheTimeout /* @in */)
+        uint32_t NetworkManagerImplementation::SetStunEndpoint (const string& endpoint /* @in */, const uint32_t port /* @in */, const uint32_t bindTimeout /* @in */, const uint32_t cacheTimeout /* @in */)
         {
             LOG_ENTRY_FUNCTION();
 
@@ -456,18 +460,27 @@ namespace WPEFramework
         }
 
         /* @brief Get the active Interface used for external world communication */
-        uint32_t NetworkManagerImplementation::GetPrimaryInterface (string& interface /* @out */)
+        uint32_t NetworkManagerImplementation::GetPrimaryInterface (string& interface /* @out */, InterfaceType& type /* @out */)
         {
             LOG_ENTRY_FUNCTION();
             if(m_ethEnabled.load() && m_ethConnected.load())
+            {
                 interface = "eth0";
+                type = INTERFACE_TYPE_ETHERNET;
+            }
             else if(m_wlanEnabled.load() && m_wlanConnected.load())
+            {
                 interface = "wlan0";
+                type = INTERFACE_TYPE_WIFI;
+            }
             else
+            {
                 interface = ""; // no active interface
+                type = INTERFACE_TYPE_UNKNOWN;
+            }
 
-            NMLOG_DEBUG("Primary interface: %s, eth0: [enabled=%d, connected=%d], wlan0: [enabled=%d, connected=%d]", 
-                        interface.c_str(), m_ethEnabled.load(), m_ethConnected.load(), m_wlanEnabled.load(), m_wlanConnected.load());
+            NMLOG_DEBUG("Primary interface: %s (type=%d), eth0: [enabled=%d, connected=%d], wlan0: [enabled=%d, connected=%d]", 
+                        interface.c_str(), static_cast<int>(type), m_ethEnabled.load(), m_ethConnected.load(), m_wlanEnabled.load(), m_wlanConnected.load());
 
             setDefaultInterface(interface);
             return Core::ERROR_NONE;
@@ -541,191 +554,213 @@ namespace WPEFramework
             return Core::ERROR_NONE;
         }
 
-        /* @brief Request for ping and get the response in as event. The GUID used in the request will be returned in the event. */
+        namespace {
+            // Names one diagnostics request in the log: the caller's guid plus a sequence number, so that requests
+            // with an empty or repeated guid can still be told apart.
+            string DiagnosticsTag(const string& guid)
+            {
+                static std::atomic<uint32_t> sequence(0);
+                return guid + "#" + std::to_string(++sequence);
+            }
+        }
+
+        uint32_t NetworkManagerImplementation::submitPing(const string& ipversion, const string& endpoint,
+                                                          const uint32_t count, const uint16_t timeout,
+                                                          const string& guid, const Notify notify, PingDone done,
+                                                          Dropped dropped)
+        {
+            if ((ipversion != "IPv4" && ipversion != "IPv6") || !Diagnostics::IsValidEndpoint(endpoint))
+            {
+                NMLOG_WARNING("Invalid arguments: ipversion=%s, endpoint of %zu bytes rejected",
+                              ipversion.c_str(), endpoint.size());
+                return Core::ERROR_BAD_REQUEST;
+            }
+
+            const bool ipv6 = (ipversion == "IPv6");
+            Diagnostics::Engine::Job job;
+            job.argv = Diagnostics::PingArgs(ipv6, count, timeout, endpoint);
+            job.tag = DiagnosticsTag(guid);
+            job.deadline = Diagnostics::PingDeadline(count, timeout);
+            job.notify = notify;
+            job.onDone = [endpoint, done](const Diagnostics::ProcessResult& result) {
+                const PingResult ping = Diagnostics::ParsePing(result);
+                NMLOG_DEBUG("Ping to %s finished, success=%d", endpoint.c_str(), ping.success);
+                done(Core::ERROR_NONE, ping);
+            };
+            job.onDrop = std::move(dropped);
+
+            const string tag = job.tag;
+            const uint32_t rc = m_diagnostics->Submit(Diagnostics::Engine::Kind::PING, std::move(job));
+            if (rc != Core::ERROR_NONE)
+                NMLOG_WARNING("Ping '%s' to %s not started: %u", tag.c_str(), endpoint.c_str(), rc);
+            else
+                NMLOG_DEBUG("Ping '%s' to %s (%s, count %u, timeout %u s) queued", tag.c_str(), endpoint.c_str(),
+                            ipversion.c_str(), count, timeout);
+            return rc;
+        }
+
+        uint32_t NetworkManagerImplementation::submitTrace(const string& ipversion, const string& endpoint,
+                                                           const uint32_t nqueries, const string& guid,
+                                                           const Notify notify, TraceDone done, Dropped dropped)
+        {
+            if ((ipversion != "IPv4" && ipversion != "IPv6") || !Diagnostics::IsValidEndpoint(endpoint))
+            {
+                NMLOG_WARNING("Invalid arguments: ipversion=%s, endpoint of %zu bytes rejected",
+                              ipversion.c_str(), endpoint.size());
+                return Core::ERROR_BAD_REQUEST;
+            }
+
+            const bool ipv6 = (ipversion == "IPv6");
+            Diagnostics::Engine::Job job;
+            job.argv = Diagnostics::TraceArgs(ipv6, nqueries, endpoint);
+            job.tag = DiagnosticsTag(guid);
+            job.deadline = Diagnostics::TraceDeadline(nqueries);
+            job.notify = notify;
+            job.onDone = [endpoint, done](const Diagnostics::ProcessResult& result) {
+                if (result.timedOut)
+                {
+                    done(Core::ERROR_TIMEDOUT, string());
+                    return;
+                }
+                NMLOG_DEBUG("Trace to %s finished, output: %s", endpoint.c_str(), result.output.c_str());
+                done(Core::ERROR_NONE, result.output);
+            };
+            job.onDrop = std::move(dropped);
+
+            const string tag = job.tag;
+            const uint32_t rc = m_diagnostics->Submit(Diagnostics::Engine::Kind::TRACE, std::move(job));
+            if (rc != Core::ERROR_NONE)
+                NMLOG_WARNING("Trace '%s' to %s not started: %u", tag.c_str(), endpoint.c_str(), rc);
+            else
+                NMLOG_DEBUG("Trace '%s' to %s (%s, %u queries) queued", tag.c_str(), endpoint.c_str(),
+                            ipversion.c_str(), nqueries);
+            return rc;
+        }
+
+        // The asynchronous entry points: return as soon as the request is queued, so this COM-RPC dispatch
+        // thread (the implementation's only one) is free for other INetworkManager calls. The result arrives later
+        // through callback->Completed(), on the engine's notifier thread.
+        uint32_t NetworkManagerImplementation::PingAsync(const string ipversion, const string endpoint,
+                                                         const uint32_t noOfRequest, const uint16_t timeOutInSeconds,
+                                                         const string guid, IPingCallback* callback)
+        {
+            LOG_ENTRY_FUNCTION();
+            if (callback == nullptr)
+                return Core::ERROR_BAD_REQUEST;
+
+            // The engine holds a reference until it has delivered the result or stopped without one. The caller
+            // keeps its own reference only until PingAsync returns.
+            callback->AddRef();
+            // Completed() is a COM-RPC call back into the caller's process; the reference is released after it.
+            auto deliver = [callback](const uint32_t result, const PingResult& ping) {
+                callback->Completed(result, ping);
+                callback->Release();
+            };
+            // Engine stopped first: release without Completed(); the caller sees its callback destroyed.
+            auto drop = [callback]() { callback->Release(); };
+
+            const uint32_t rc = submitPing(ipversion, endpoint, noOfRequest, timeOutInSeconds, guid,
+                                           Notify::DISPATCHED, deliver, drop);
+            if (rc != Core::ERROR_NONE)
+                callback->Release();
+            return rc;
+        }
+
+        uint32_t NetworkManagerImplementation::TraceAsync(const string ipversion, const string endpoint,
+                                                          const uint32_t noOfRequest, const string guid,
+                                                          ITraceCallback* callback)
+        {
+            LOG_ENTRY_FUNCTION();
+            if (callback == nullptr)
+                return Core::ERROR_BAD_REQUEST;
+
+            // Same reference handling as PingAsync.
+            callback->AddRef();
+            auto deliver = [callback](const uint32_t result, const string& output) {
+                callback->Completed(result, output);
+                callback->Release();
+            };
+            auto drop = [callback]() { callback->Release(); };
+
+            const uint32_t rc = submitTrace(ipversion, endpoint, noOfRequest, guid, Notify::DISPATCHED, deliver, drop);
+            if (rc != Core::ERROR_NONE)
+                callback->Release();
+            return rc;
+        }
+
+        namespace {
+            // Wait state of one deprecated synchronous Ping/Trace. Shared with the engine's callbacks, so it stays
+            // valid even if the engine finishes with the request after the caller returned.
+            template <typename RESULT>
+            struct SyncResult {
+                std::mutex lock;
+                std::condition_variable signal;
+                bool done = false;
+                uint32_t result = Core::ERROR_UNAVAILABLE;
+                RESULT value{};
+
+                void Set(const uint32_t rc, const RESULT& completed)
+                {
+                    std::lock_guard<std::mutex> guard(lock);
+                    done = true;
+                    result = rc;
+                    value = completed;
+                    signal.notify_all();
+                }
+                uint32_t Wait(RESULT& completed)
+                {
+                    std::unique_lock<std::mutex> guard(lock);
+                    signal.wait(guard, [this] { return done; });
+                    completed = value;
+                    return result;
+                }
+            };
+        }
+
+        // Deprecated synchronous Ping/Trace: same engine, but this COM-RPC dispatch thread waits for the result.
+        // Notify::INLINE: the lane worker sets the result itself, so this works even while the notifier thread is
+        // busy in a callback (for example a Completed() that calls this method).
         uint32_t NetworkManagerImplementation::Ping (const string ipversion /* @in */,  const string endpoint /* @in */, const uint32_t noOfRequest /* @in */, const uint16_t timeOutInSeconds /* @in */, const string guid /* @in */, string& response /* @out */)
         {
             LOG_ENTRY_FUNCTION();
-            char cmd[100] = "";
-            string tempResult = "";
-            if (endpoint.empty() || (ipversion != "IPv4" && ipversion != "IPv6"))
-            {
-                NMLOG_WARNING("Invalid arguments: endpoint=%s, ipversion=%s", endpoint.c_str(), ipversion.c_str());
-                return Core::ERROR_BAD_REQUEST;
-            }
-            if(0 == strcasecmp("IPv6", ipversion.c_str()))
-            {
-                snprintf(cmd, sizeof(cmd), "ping6 -c %d -W %d -i 0.002 '%s' 2>&1", noOfRequest, timeOutInSeconds, endpoint.c_str());
-            }
-            else
-            {
-                snprintf(cmd, sizeof(cmd), "ping  -c %d -W %d -i 0.002 '%s' 2>&1", noOfRequest, timeOutInSeconds, endpoint.c_str());
-            }
+            auto sync = std::make_shared<SyncResult<PingResult>>();
+            auto deliver = [sync](const uint32_t result, const PingResult& ping) { sync->Set(result, ping); };
+            auto drop = [sync]() { sync->Set(Core::ERROR_UNAVAILABLE, PingResult{}); };
 
-            NMLOG_DEBUG ("The Command is %s", cmd);
-            string commandToExecute(cmd);
-            executeExternally(NETMGR_PING, commandToExecute, tempResult);
+            uint32_t rc = submitPing(ipversion, endpoint, noOfRequest, timeOutInSeconds, guid, Notify::INLINE, deliver,
+                                     drop);
+            if (rc != Core::ERROR_NONE)
+                return rc;
 
-            JsonObject temp;
-            temp.FromString(tempResult);
-            temp["endpoint"] = endpoint;
-            temp.ToString(response);
-
-            return Core::ERROR_NONE;
+            PingResult ping{};
+            rc = sync->Wait(ping);
+            if (rc == Core::ERROR_NONE)
+                Diagnostics::PingJson(ping, endpoint).ToString(response);
+            return rc;
         }
 
-        /* @brief Request for trace get the response in as event. The GUID used in the request will be returned in the event. */
         uint32_t NetworkManagerImplementation::Trace (const string ipversion /* @in */,  const string endpoint /* @in */, const uint32_t noOfRequest /* @in */, const string guid /* @in */, string& response /* @out */)
         {
             LOG_ENTRY_FUNCTION();
-            char cmd[256] = "";
-            string tempResult = "";
-            if (endpoint.empty() || (ipversion != "IPv4" && ipversion != "IPv6"))
-            {
-                NMLOG_WARNING("Invalid arguments: endpoint=%s, ipversion=%s", endpoint.c_str(), ipversion.c_str());
-                return Core::ERROR_BAD_REQUEST;
-            }
-            if(0 == strcasecmp("IPv6", ipversion.c_str()))
-            {
-                snprintf(cmd, 256, "traceroute6 -w 3 -m 6 -q %d %s 64 2>&1", noOfRequest, endpoint.c_str());
-            }
-            else
-            {
-                snprintf(cmd, 256, "traceroute -w 3 -m 6 -q %d %s 52 2>&1", noOfRequest, endpoint.c_str());
-            }
+            auto sync = std::make_shared<SyncResult<string>>();
+            auto deliver = [sync](const uint32_t result, const string& output) { sync->Set(result, output); };
+            auto drop = [sync]() { sync->Set(Core::ERROR_UNAVAILABLE, string()); };
 
-            NMLOG_DEBUG ("The Command is %s", cmd);
-            string commandToExecute(cmd);
-            executeExternally(NETMGR_TRACE, commandToExecute, tempResult);
+            uint32_t rc = submitTrace(ipversion, endpoint, noOfRequest, guid, Notify::INLINE, deliver, drop);
+            if (rc != Core::ERROR_NONE)
+                return rc;
 
-            JsonObject temp;
-            temp["endpoint"] = endpoint;
-            temp["results"] = tempResult;
-            temp.ToString(response);
-
-            return Core::ERROR_NONE;
+            string output;
+            rc = sync->Wait(output);
+            if (rc == Core::ERROR_NONE)
+                Diagnostics::TraceJson(output, endpoint).ToString(response);
+            return rc;
         }
 
-        void NetworkManagerImplementation::executeExternally(NetworkEvents event, const string commandToExecute, string& response)
+        void NetworkManagerImplementation::SetDiagnosticsRunner(std::shared_ptr<Diagnostics::IProcessRunner> runner)
         {
-            LOG_ENTRY_FUNCTION();
-            FILE *pipe = NULL;
-            string output{};
-            char buffer[1024];
-            JsonObject pingResult;
-            int exitStatus;
-
-            pipe = popen(commandToExecute.c_str(), "r");
-            if (pipe == NULL)
-            {
-                NMLOG_INFO ("%s: failed to open file '%s' for read mode with result: %s", __FUNCTION__, commandToExecute.c_str(), strerror(errno));
-                return;
-            }
-
-            if (NETMGR_PING == event)
-            {
-                while (!feof(pipe) && fgets(buffer, 1024, pipe) != NULL)
-                {
-                    // remove newline from buffer
-                    buffer[strcspn(buffer, "\n")] = '\0';
-                    string line(buffer);
-
-                    if( line.find( "packet" ) != string::npos )
-                    {
-                        //Example: 10 packets transmitted, 10 packets received, 0% packet loss
-                        stringstream ss( line );
-                        int transCount;
-                        ss >> transCount;
-                        pingResult["packetsTransmitted"] = transCount;
-
-                        string token;
-                        getline( ss, token, ',' );
-                        getline( ss, token, ',' );
-                        stringstream ss2( token );
-                        int rxCount;
-                        ss2 >> rxCount;
-                        pingResult["packetsReceived"] = rxCount;
-
-                        getline( ss, token, ',' );
-                        string prefix = token.substr(0, token.find("%"));
-                        pingResult["packetLoss"] = prefix.c_str();
-
-                    }
-                    else if( line.find( "min/avg/max" ) != string::npos )
-                    {
-                        //Example: round-trip min/avg/max = 17.038/18.310/20.197 ms
-                        stringstream ss( line );
-                        string fullpath;
-                        getline( ss, fullpath, '=' );
-                        getline( ss, fullpath, '=' );
-
-                        string prefix;
-                        int index = fullpath.find("/");
-                        if (index >= 0)
-                        {
-                            prefix = fullpath.substr(0, fullpath.find("/"));
-                            pingResult["tripMin"] = prefix.c_str();
-                        }
-
-                        index = fullpath.find("/");
-                        if (index >= 0)
-                        {
-                            fullpath = fullpath.substr(index + 1, fullpath.length());
-                            prefix = fullpath.substr(0, fullpath.find("/"));
-                            pingResult["tripAvg"] = prefix.c_str();
-                        }
-
-                        index = fullpath.find("/");
-                        if (index >= 0)
-                        {
-                            fullpath = fullpath.substr(index + 1, fullpath.length());
-                            prefix = fullpath.substr(0, fullpath.find("/"));
-                            pingResult["tripMax"] = prefix.c_str();
-                        }
-
-                        index = fullpath.find("/");
-                        if (index >= 0)
-                        {
-                            fullpath = fullpath.substr(index + 1, fullpath.length());
-                            pingResult["tripStdDev"] = fullpath.c_str();
-                        }
-                    }
-                    else if( line.find( "bad" ) != string::npos )
-                    {
-                        pingResult["success"] = false;
-                        pingResult["error"] = "Bad Address";
-                    }
-                }
-                exitStatus = pclose(pipe);
-                // Check the exit status to determine if the command was successful
-                if (WIFEXITED(exitStatus) && WEXITSTATUS(exitStatus) == 0) {
-                    pingResult["success"] = true;
-                } else {
-                    pingResult["success"] = false;
-                    pingResult["error"] = "Could not ping endpoint";
-                }
-
-                pingResult.ToString(response);
-                NMLOG_DEBUG("Response is, %s", response.c_str());
-            }
-            else if (NETMGR_TRACE == event)
-            {
-
-                // We return the entire output of the trace command but since this contains newlines it is not valid as
-                // a json value so we will parse the output into an array of strings, one element for each line.
-                JsonArray list;
-                while (!feof(pipe) && fgets(buffer, 1024, pipe) != NULL)
-                {
-                    // remove newline from buffer
-                    buffer[strcspn(buffer, "\n")] = ' ';
-                    string line(buffer);
-                    list.Add(line);
-                }
-
-                pclose(pipe);
-                list.ToString(response);
-                NMLOG_DEBUG("Response is, %s", response.c_str());
-            }
-            return;
+            m_diagnostics.reset();
+            m_diagnostics.reset(new Diagnostics::Engine(std::move(runner)));
         }
 
         void NetworkManagerImplementation::filterScanResults(JsonArray &ssids,
@@ -777,7 +812,7 @@ namespace WPEFramework
                 if (ssidMatches && freqMatches)
                     result.Add(object);
             }
-            ssids = result;
+            ssids = std::move(result);
             NMLOG_DEBUG("After filtering, found %d SSIDs.", ssids.Length());
         }
 
@@ -1017,7 +1052,7 @@ namespace WPEFramework
             return;
         }
 
-        void NetworkManagerImplementation::ReportActiveInterfaceChange(const string prevActiveInterface, const string currentActiveinterface)
+        void NetworkManagerImplementation::ReportActiveInterfaceChange(const string& prevActiveInterface, const string currentActiveinterface)
         {
             LOG_ENTRY_FUNCTION();
 
@@ -1121,7 +1156,7 @@ namespace WPEFramework
             }
         }
 
-        void NetworkManagerImplementation::ReportInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string interface, const string& reason)
+        void NetworkManagerImplementation::ReportInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string& interface, const string& reason)
         {
             LOG_ENTRY_FUNCTION();
 #if USE_TELEMETRY
@@ -1136,8 +1171,8 @@ namespace WPEFramework
             }
 #endif
             {
-                const string noInternetReason = (currState == Exchange::INetworkManager::INTERNET_NOT_AVAILABLE) ? reason : string();
-                InternetStatusChangeData eventData{prevState, currState, interface, noInternetReason};
+                string noInternetReason = (currState == Exchange::INetworkManager::INTERNET_NOT_AVAILABLE) ? reason : string();
+                InternetStatusChangeData eventData{prevState, currState, interface, std::move(noInternetReason)};
                 NMLOG_INFO("Posting onInternetStatusChange with current state as %u", (unsigned)currState);
                 enqueueEvent(NM_ON_INTERNETSTATUS_CHANGE, std::move(eventData));
             }
@@ -1231,7 +1266,7 @@ namespace WPEFramework
             logSSIDs(LOG_LEVEL_INFO, filterResult);
 
             {
-                AvailableSSIDsData eventData{jsonOfFilterScanResults};
+                AvailableSSIDsData eventData{std::move(jsonOfFilterScanResults)};
                 enqueueEvent(NM_ON_AVAILABLESSIDS, std::move(eventData));
             }
         }
@@ -1525,7 +1560,7 @@ namespace WPEFramework
             m_stopThread.store(false);
         }
 
-        void NetworkManagerImplementation::ReportWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string ssid)
+        void NetworkManagerImplementation::ReportWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string& ssid)
         {
             LOG_ENTRY_FUNCTION();
 
@@ -1564,12 +1599,12 @@ namespace WPEFramework
             logTelemetry("NM_WIFI_STATUS", stateStr);
 #endif
             {
-                WiFiStateChangeData eventData{state, reportSSID};
+                WiFiStateChangeData eventData{state, std::move(reportSSID)};
                 enqueueEvent(NM_ON_WIFISTATE_CHANGE, std::move(eventData));
             }
         }
 
-        void NetworkManagerImplementation::ReportWiFiSignalQualityChange(const string ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
+        void NetworkManagerImplementation::ReportWiFiSignalQualityChange(const string& ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
         {
             LOG_ENTRY_FUNCTION();
             {
@@ -1799,7 +1834,7 @@ namespace WPEFramework
 
         std::set<std::string> NetworkManagerImplementation::swapIpCache(
             const std::string& iface, const std::string& ipFamily,
-            IpFamilyCache newCache)
+            IpFamilyCache&& newCache)
         {
             std::set<std::string> oldKeys;
             std::lock_guard<std::mutex> lock(m_ipCacheMutex);

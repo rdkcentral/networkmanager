@@ -85,6 +85,7 @@ endif()
                                      
 add_library(${MODULE_IMPL_NAME} SHARED
                             NetworkManagerImplementation.cpp
+                            NetworkManagerDiagnostics.cpp
                             NetworkManagerStunClient.cpp
                             NetworkManagerLogger.cpp
                             NetworkManagerPowerClient.cpp
@@ -130,6 +131,7 @@ if(ENABLE_GNOME_NETWORKMANAGER)
             gnome/NetworkManagerGnomeWIFI.cpp
             gnome/NetworkManagerGnomeEvents.cpp
             gnome/NetworkManagerGnomeUtils.cpp
+            gnome/NetworkManagerGnomePropertyFollower.cpp
             NetworkManagerSecretAgent.cpp )
         if(ENABLE_MIGRATION_MFRMGR_SUPPORT)
             target_sources(${MODULE_IMPL_NAME} PRIVATE
