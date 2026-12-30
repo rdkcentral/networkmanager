@@ -42,7 +42,7 @@ namespace WPEFramework
         {
             NMLOG_INFO("calling 'ReportInterfaceStateChange' cb");
         }
-        void NetworkManagerImplementation::ReportActiveInterfaceChange(const string prevActiveInterface, const string currentActiveinterface)
+        void NetworkManagerImplementation::ReportActiveInterfaceChange(const string& prevActiveInterface, const string currentActiveinterface)
         {
             NMLOG_INFO("calling 'ReportActiveInterfaceChange' cb");
         }
@@ -50,7 +50,7 @@ namespace WPEFramework
         {
             NMLOG_INFO("calling 'ReportIPAddressChange' cb");
         }
-        void NetworkManagerImplementation::ReportInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string interface, const string& reason)
+        void NetworkManagerImplementation::ReportInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string& interface, const string& reason)
         {
             NMLOG_INFO("calling 'ReportInternetStatusChange' cb");
         }
@@ -58,11 +58,11 @@ namespace WPEFramework
         {
             NMLOG_INFO("calling 'ReportAvailableSSIDs' cb");
         }
-        void NetworkManagerImplementation::ReportWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string ssid)
+        void NetworkManagerImplementation::ReportWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string& ssid)
         {
             NMLOG_INFO("calling 'ReportWiFiStateChange' cb");
         }
-        void NetworkManagerImplementation::ReportWiFiSignalQualityChange(const string ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
+        void NetworkManagerImplementation::ReportWiFiSignalQualityChange(const string& ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality)
         {
             NMLOG_INFO("calling 'ReportWiFiSignalQualityChange' cb");
         }
@@ -165,9 +165,9 @@ int main()
                 break;
             }
             case 2: {
-                Exchange::INetworkManager::WiFiSSIDInfo ssidinfo;
-                if (wifiMgr->wifiConnectedSSIDInfo(ssidinfo))
-                    NMLOG_INFO("Connected SSID: %s", ssidinfo.ssid.c_str());
+                const GnomeNetworkManagerEvents::WifiConnSnapshot snapshot = GnomeNetworkManagerEvents::getWifiConnCache();
+                if (snapshot.present && snapshot.hasActiveAP)
+                    NMLOG_INFO("Connected SSID: %s", snapshot.ssidInfo.ssid.c_str());
                 else
                     NMLOG_ERROR("Failed to get connected SSID");
                 break;
@@ -268,9 +268,9 @@ int main()
                 break;
             }
             case 8: {
-                Exchange::INetworkManager::WiFiState state;
-                if (wifiMgr->getWifiState(state)) {
-                    NMLOG_INFO("WiFi State: %d", state);  // Assuming state is an enum or int
+                const GnomeNetworkManagerEvents::WifiConnSnapshot snapshot = GnomeNetworkManagerEvents::getWifiConnCache();
+                if (snapshot.present) {
+                    NMLOG_INFO("WiFi device state: %d", static_cast<int>(snapshot.state));
                 } else {
                     NMLOG_ERROR("Failed to get WiFi state");
                 }

@@ -27,3 +27,7 @@
 
 #include <core/core.h>
 #include <plugins/plugins.h>
+
+#include "NetworkManagerLogger.h"
+// DeferredReply.h has no logger of its own; its debug messages go to this plugin's log.
+#define DEFERRED_REPLY_DEBUG(FMT, ...) NMLOG_DEBUG(FMT, ##__VA_ARGS__)
