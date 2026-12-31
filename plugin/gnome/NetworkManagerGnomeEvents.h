@@ -41,9 +41,6 @@ namespace WPEFramework
         std::string ifnameEth0;
     } NMEvents;
 
-    bool setHostname(NMConnection *connection, const std::string& hostname);
-    extern std::mutex hostnameMutex;
-
     class GnomeNetworkManagerEvents
     {
 

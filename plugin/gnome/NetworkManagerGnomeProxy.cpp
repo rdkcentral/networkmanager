@@ -23,6 +23,7 @@
 #include <fstream>
 #include <sstream>
 #include <chrono>
+#include <mutex>
 #include <utility>
 using namespace WPEFramework;
 using namespace WPEFramework::Plugin;
@@ -64,6 +65,83 @@ namespace WPEFramework
                 g_main_context_iteration(context, TRUE);
             }
             g_main_context_unref(context);
+        }
+
+        static std::mutex hostnameMutex;
+
+        static bool setConnectionHostname(NMConnection *connection, const std::string& hostname)
+        {
+            GError *error = nullptr;
+            NMSettingIPConfig *sIPv4 = nullptr;
+            NMSettingIPConfig *sIPv6 = nullptr;
+            bool needChange = false;
+
+            if (connection == nullptr) {
+                NMLOG_ERROR("Connection is NULL");
+                return false;
+            }
+
+            sIPv4 = nm_connection_get_setting_ip4_config(connection);
+            if (sIPv4) {
+                const char* existingHostname = nm_setting_ip_config_get_dhcp_hostname(sIPv4);
+                const gboolean sendHostname = nm_setting_ip_config_get_dhcp_send_hostname(sIPv4);
+
+                if (!sendHostname || !existingHostname || hostname != existingHostname)
+                    needChange = true;
+            }
+            else
+                needChange = true;
+
+            sIPv6 = nm_connection_get_setting_ip6_config(connection);
+            if (sIPv6) {
+                const char* existingHostname = nm_setting_ip_config_get_dhcp_hostname(sIPv6);
+                const gboolean sendHostname = nm_setting_ip_config_get_dhcp_send_hostname(sIPv6);
+
+                if (!sendHostname || !existingHostname || hostname != existingHostname)
+                    needChange = true;
+            }
+            else
+                needChange = true;
+
+            if (!needChange) {
+                NMLOG_DEBUG("Hostname already set to '%s', no changes needed", hostname.c_str());
+                return true;
+            }
+
+            NMLOG_DEBUG("Setting hostname to '%s' for connection '%s'",
+                        hostname.c_str(), nm_connection_get_id(connection));
+
+            if (!sIPv4) {
+                sIPv4 = NM_SETTING_IP_CONFIG(nm_setting_ip4_config_new());
+                nm_connection_add_setting(connection, NM_SETTING(sIPv4));
+            }
+            g_object_set(sIPv4,
+                         NM_SETTING_IP_CONFIG_DHCP_HOSTNAME, hostname.c_str(),
+                         NM_SETTING_IP_CONFIG_DHCP_SEND_HOSTNAME, TRUE,
+                         NULL);
+
+            if (!sIPv6) {
+                sIPv6 = NM_SETTING_IP_CONFIG(nm_setting_ip6_config_new());
+                nm_connection_add_setting(connection, NM_SETTING(sIPv6));
+            }
+            g_object_set(sIPv6,
+                         NM_SETTING_IP_CONFIG_DHCP_HOSTNAME, hostname.c_str(),
+                         NM_SETTING_IP_CONFIG_DHCP_SEND_HOSTNAME, TRUE,
+                         NULL);
+
+            const gboolean committed = nm_remote_connection_commit_changes(
+                NM_REMOTE_CONNECTION(connection), TRUE, nullptr, &error);
+            if (!committed || error != nullptr) {
+                NMLOG_ERROR("Failed to commit changes: %s",
+                            error ? error->message : "commit returned failure");
+                if (error)
+                    g_error_free(error);
+                return false;
+            }
+
+            NMLOG_INFO("DHCP hostname set to '%s' for connection '%s'",
+                       hostname.c_str(), nm_connection_get_id(connection));
+            return true;
         }
 
         wifiManager *wifi = nullptr;
@@ -112,7 +190,7 @@ namespace WPEFramework
                 return Core::ERROR_BAD_REQUEST;
             }
 
-            // Held across profile commits and persistence so automatic hostname sync cannot interleave.
+            // Serialize concurrent API calls across profile commits and persistence.
             std::lock_guard<std::mutex> hostnameLock(hostnameMutex);
 
             NMClient *client = createProxyClient(m_nmContext);
@@ -149,7 +227,7 @@ namespace WPEFramework
                         continue;
                     }
 
-                    if(!setHostname(connection, hostname))
+                    if(!setConnectionHostname(connection, hostname))
                     {
                         NMLOG_ERROR("Failed to set hostname for connection at index %d", i);
                         deleteProxyClient(client);
