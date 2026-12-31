@@ -23,6 +23,7 @@
 #include <string.h>
 #include <iostream>
 #include <atomic>
+#include <mutex>
 #include "INetworkManager.h"
 
 namespace WPEFramework
@@ -98,7 +99,9 @@ namespace WPEFramework
         ~GnomeNetworkManagerEvents();
         std::atomic<bool>isEventThrdActive = {false};
         std::atomic<bool>doScanNotify = {false};
-        NMEvents nmEvents;
+        std::atomic<bool>stopRequested = {false};
+        std::mutex loopMutex;
+        NMEvents nmEvents{};
         GThread *eventThrdID;
     };
 

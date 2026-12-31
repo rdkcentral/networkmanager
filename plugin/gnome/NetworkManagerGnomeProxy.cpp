@@ -23,6 +23,7 @@
 #include <fstream>
 #include <sstream>
 #include <chrono>
+#include <mutex>
 #include <utility>
 using namespace WPEFramework;
 using namespace WPEFramework::Plugin;
@@ -66,6 +67,83 @@ namespace WPEFramework
             g_main_context_unref(context);
         }
 
+        static std::mutex hostnameMutex;
+
+        static bool setConnectionHostname(NMConnection *connection, const std::string& hostname)
+        {
+            GError *error = nullptr;
+            NMSettingIPConfig *sIPv4 = nullptr;
+            NMSettingIPConfig *sIPv6 = nullptr;
+            bool needChange = false;
+
+            if (connection == nullptr) {
+                NMLOG_ERROR("Connection is NULL");
+                return false;
+            }
+
+            sIPv4 = nm_connection_get_setting_ip4_config(connection);
+            if (sIPv4) {
+                const char* existingHostname = nm_setting_ip_config_get_dhcp_hostname(sIPv4);
+                const gboolean sendHostname = nm_setting_ip_config_get_dhcp_send_hostname(sIPv4);
+
+                if (!sendHostname || !existingHostname || hostname != existingHostname)
+                    needChange = true;
+            }
+            else
+                needChange = true;
+
+            sIPv6 = nm_connection_get_setting_ip6_config(connection);
+            if (sIPv6) {
+                const char* existingHostname = nm_setting_ip_config_get_dhcp_hostname(sIPv6);
+                const gboolean sendHostname = nm_setting_ip_config_get_dhcp_send_hostname(sIPv6);
+
+                if (!sendHostname || !existingHostname || hostname != existingHostname)
+                    needChange = true;
+            }
+            else
+                needChange = true;
+
+            if (!needChange) {
+                NMLOG_DEBUG("Hostname already set to '%s', no changes needed", hostname.c_str());
+                return true;
+            }
+
+            NMLOG_DEBUG("Setting hostname to '%s' for connection '%s'",
+                        hostname.c_str(), nm_connection_get_id(connection));
+
+            if (!sIPv4) {
+                sIPv4 = NM_SETTING_IP_CONFIG(nm_setting_ip4_config_new());
+                nm_connection_add_setting(connection, NM_SETTING(sIPv4));
+            }
+            g_object_set(sIPv4,
+                         NM_SETTING_IP_CONFIG_DHCP_HOSTNAME, hostname.c_str(),
+                         NM_SETTING_IP_CONFIG_DHCP_SEND_HOSTNAME, TRUE,
+                         NULL);
+
+            if (!sIPv6) {
+                sIPv6 = NM_SETTING_IP_CONFIG(nm_setting_ip6_config_new());
+                nm_connection_add_setting(connection, NM_SETTING(sIPv6));
+            }
+            g_object_set(sIPv6,
+                         NM_SETTING_IP_CONFIG_DHCP_HOSTNAME, hostname.c_str(),
+                         NM_SETTING_IP_CONFIG_DHCP_SEND_HOSTNAME, TRUE,
+                         NULL);
+
+            const gboolean committed = nm_remote_connection_commit_changes(
+                NM_REMOTE_CONNECTION(connection), TRUE, nullptr, &error);
+            if (!committed || error != nullptr) {
+                NMLOG_ERROR("Failed to commit changes: %s",
+                            error ? error->message : "commit returned failure");
+                if (error)
+                    g_error_free(error);
+                return false;
+            }
+
+            NMLOG_INFO("DHCP hostname set to '%s' for connection '%s'",
+                       hostname.c_str(), nm_connection_get_id(connection));
+            return true;
+        }
+
         wifiManager *wifi = nullptr;
         GnomeNetworkManagerEvents *nmEvent = nullptr;
         NetworkManagerImplementation* _instance = nullptr;
@@ -98,137 +176,6 @@ namespace WPEFramework
             return deviceState;
         }
 
-        static bool setHostname(NMConnection *connection, const std::string& hostname)
-        {
-            GError *error = NULL;
-            NMSettingIPConfig *sIPv4 = NULL;
-            NMSettingIPConfig *sIPv6 = NULL;
-            bool needChange = false;
-
-            if(connection == NULL) {
-                NMLOG_ERROR("Connection is NULL");
-                return false;
-            }
-
-            sIPv4 = nm_connection_get_setting_ip4_config(connection);
-            if (sIPv4) {
-                const char* existingHostname = nm_setting_ip_config_get_dhcp_hostname(sIPv4);
-                gboolean sendHostname = nm_setting_ip_config_get_dhcp_send_hostname(sIPv4);
-
-                if (!sendHostname || !existingHostname || hostname != existingHostname) {
-                    needChange = true;
-                }
-            }
-            else
-                needChange = true;
-
-            sIPv6 = nm_connection_get_setting_ip6_config(connection);
-            if (sIPv6) {
-                const char* existingHostname = nm_setting_ip_config_get_dhcp_hostname(sIPv6);
-                gboolean sendHostname = nm_setting_ip_config_get_dhcp_send_hostname(sIPv6);
-                
-                if (!sendHostname || !existingHostname || hostname != existingHostname) {
-                    needChange = true;
-                }
-            }
-            else
-                needChange = true;
-
-            if (!needChange) {
-                NMLOG_DEBUG("Hostname already set to '%s', no changes needed", hostname.c_str());
-                return true;
-            }
-
-            NMLOG_DEBUG("Setting hostname to '%s' for connection '%s'", hostname.c_str(), nm_connection_get_id(connection));
-
-            if (!sIPv4) {
-                sIPv4 = NM_SETTING_IP_CONFIG(nm_setting_ip4_config_new());
-                nm_connection_add_setting(connection, NM_SETTING(sIPv4));
-            }
-            g_object_set(sIPv4,
-                        NM_SETTING_IP_CONFIG_DHCP_HOSTNAME, hostname.c_str(),
-                        NM_SETTING_IP_CONFIG_DHCP_SEND_HOSTNAME, TRUE,
-                        NULL);
-
-            if (!sIPv6) {
-                sIPv6 = NM_SETTING_IP_CONFIG(nm_setting_ip6_config_new());
-                nm_connection_add_setting(connection, NM_SETTING(sIPv6));
-            }
-            g_object_set(sIPv6,
-                        NM_SETTING_IP_CONFIG_DHCP_HOSTNAME, hostname.c_str(),
-                        NM_SETTING_IP_CONFIG_DHCP_SEND_HOSTNAME, TRUE,
-                        NULL);
-
-            nm_remote_connection_commit_changes(NM_REMOTE_CONNECTION(connection), TRUE, NULL, &error);
-            if(error) {
-                NMLOG_ERROR("Failed to commit changes: %s", error->message);
-                g_error_free(error);
-                return false;
-            }
-
-            return true;
-        }
-
-        static bool modifyDefaultConnConfig(NMClient *client)
-        {
-            const GPtrArray *connections = NULL;
-            NMConnection *connection = NULL;
-            std::string hostname{};
-
-            if (client == nullptr) {
-                NMLOG_ERROR("NMClient is NULL");
-                return false;
-            }
-
-            // read persistent hostname if exist
-            if(!nmUtils::readPersistentHostname(hostname))
-            {
-                hostname = nmUtils::deviceHostname(); // default hostname as default hostname
-            }
-
-            // Validate hostname is non-empty regardless of source (persistent or default)
-            if(hostname.empty())
-            {
-                NMLOG_WARNING("Hostname is empty. No modification will be made to NM connections.");
-                return false;
-            }
-
-            connections = nm_client_get_connections(client);
-            if (connections == NULL || connections->len == 0) {
-                NMLOG_ERROR("Could not get nm connections");
-                return false;
-            }
-
-            for (uint32_t i = 0; i < connections->len; i++)
-            {
-                connection = NM_CONNECTION(connections->pdata[i]);
-                if(connection == NULL)
-                {
-                    NMLOG_ERROR("Connection at index %d is NULL", i);
-                    continue;
-                }
-
-                const char *iface = nm_connection_get_interface_name(connection);
-                if(!iface)
-                {
-                    NMLOG_WARNING("Failed to get connection interface name !");
-                    continue;
-                }
-
-                std::string interface = iface;
-                if(interface != nmUtils::ethIface() && interface != nmUtils::wlanIface()) {
-                    NMLOG_DEBUG("Skipping non-ethernet/wifi connection type: %s", interface.c_str());
-                    continue;
-                }
-
-                if(!setHostname(connection, hostname)) {
-                    NMLOG_WARNING("Failed to set hostname for connection at index %d", i);
-                }
-            }
-
-            return true;
-        }
-
         /* @brief Set the dhcp hostname */
         uint32_t NetworkManagerImplementation::SetHostname(const string& hostname /* @in */)
         {
@@ -242,6 +189,9 @@ namespace WPEFramework
                 NMLOG_ERROR("Invalid hostname length: %zu", hostname.length());
                 return Core::ERROR_BAD_REQUEST;
             }
+
+            // Serialize concurrent API calls across profile commits and persistence.
+            std::lock_guard<std::mutex> hostnameLock(hostnameMutex);
 
             NMClient *client = createProxyClient(m_nmContext);
             if (client == nullptr) {
@@ -277,7 +227,7 @@ namespace WPEFramework
                         continue;
                     }
 
-                    if(!setHostname(connection, hostname))
+                    if(!setConnectionHostname(connection, hostname))
                     {
                         NMLOG_ERROR("Failed to set hostname for connection at index %d", i);
                         deleteProxyClient(client);
@@ -316,26 +266,8 @@ namespace WPEFramework
             // Create an isolated GMainContext for per-call NMClient creation.
             m_nmContext = g_main_context_new();
 
-            // Create a temporary client for one-time init work
-            NMClient *initClient = createProxyClient(m_nmContext);
-            if (initClient == NULL) {
-                NMLOG_FATAL("Error initializing NMClient during platform_init");
-                g_main_context_unref(m_nmContext);
-                m_nmContext = nullptr;
-                return;
-            }
-
             nmUtils::getDeviceProperties(); // get interface name form '/etc/device.proprties'
-            modifyDefaultConnConfig(initClient);
-            NMDeviceState ethState = ifaceState(initClient, nmUtils::ethIface());
-            if(ethState > NM_DEVICE_STATE_DISCONNECTED && ethState < NM_DEVICE_STATE_DEACTIVATING)
-                setDefaultInterface(nmUtils::ethIface());
-            else
-                setDefaultInterface(nmUtils::wlanIface());
-
-            NMLOG_INFO("default interface is %s",  getDefaultInterface().c_str());
-
-            deleteProxyClient(initClient);
+            setDefaultInterface(nmUtils::wlanIface());
 
             // getInitialConnectionState function not called here, as event monitor will report the initial state
             nmEvent = GnomeNetworkManagerEvents::getInstance();
