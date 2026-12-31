@@ -30,7 +30,9 @@ namespace WPEFramework
             ID_NETWORKMANAGER                               = 0x800004E0,
             ID_NETWORKMANAGER_NOTIFICATION                  = ID_NETWORKMANAGER + 1,
             ID_NETWORKMANAGER_INTERFACE_DETAILS_ITERATOR    = ID_NETWORKMANAGER + 2,
-            ID_NETWORKMANAGER_WIFI_SECURITY_MODE_ITERATOR   = ID_NETWORKMANAGER + 3
+            ID_NETWORKMANAGER_WIFI_SECURITY_MODE_ITERATOR   = ID_NETWORKMANAGER + 3,
+            ID_NETWORKMANAGER_PING_CALLBACK                 = ID_NETWORKMANAGER + 4,
+            ID_NETWORKMANAGER_TRACE_CALLBACK                = ID_NETWORKMANAGER + 5
         };
 
         /* @json @text:keep */
@@ -41,6 +43,7 @@ namespace WPEFramework
 
             // Define the RPC methods
             enum InterfaceType : uint8_t {
+                INTERFACE_TYPE_UNKNOWN  /* @text: UNKNOWN */,
                 INTERFACE_TYPE_ETHERNET /* @text: ETHERNET */,
                 INTERFACE_TYPE_WIFI     /* @text: WIFI */,
                 INTERFACE_TYPE_P2P      /* @text: P2P */,
@@ -207,7 +210,7 @@ namespace WPEFramework
             virtual uint32_t GetAvailableInterfaces (IInterfaceDetailsIterator*& interfaces/* @out */) = 0;
 
             /* @brief Get the Primary Interface used for external world communication */
-            virtual uint32_t GetPrimaryInterface (string& interface /* @out */) = 0;
+            virtual uint32_t GetPrimaryInterface (string& interface /* @out */, InterfaceType& type /* @out */) = 0;
 
             /* @brief Enable/Disable the given interface */
             virtual uint32_t SetInterfaceState (const string& interface /* @in */, const bool enabled /* @in */) = 0;
@@ -222,7 +225,7 @@ namespace WPEFramework
             /* @brief Get STUN Endpoint to be used for identifying Public IP */
             virtual uint32_t GetStunEndpoint (string &endpoint /* @out */, uint32_t &port /* @out */, uint32_t &timeout /* @out */, uint32_t &cacheLifetime/* @out */) const = 0;
             /* @brief Set STUN Endpoint to be used to identify Public IP */
-            virtual uint32_t SetStunEndpoint (string const endpoint /* @in */, const uint32_t port /* @in */, const uint32_t timeout /* @in */, const uint32_t cacheLifetime /* @in */)  = 0;
+            virtual uint32_t SetStunEndpoint (const string& endpoint /* @in */, const uint32_t port /* @in */, const uint32_t timeout /* @in */, const uint32_t cacheLifetime /* @in */)  = 0;
 
             /* @brief Get ConnectivityTest Endpoints */
             virtual uint32_t GetConnectivityTestEndpoints(IStringIterator*& endpoints/* @out */) const = 0;
@@ -238,10 +241,10 @@ namespace WPEFramework
             /* @brief Get the Public IP used for external world communication */
             virtual uint32_t GetPublicIP (string& interface /* @inout */, string &ipversion /* @inout */,  string& ipaddress /* @out */) = 0;
 
-            /* @brief Request for ping and get the response in as event. The GUID used in the request will be returned in the event. */
+            /* @brief Run ping and return the result. Deprecated: blocks the implementation for the duration of the ping; use PingAsync. */
             virtual uint32_t Ping (const string ipversion /* @in */,  const string endpoint /* @in */, const uint32_t count /* @in */, const uint16_t timeout /* @in */, const string guid /* @in */, string& response /* @out */) = 0;
 
-            /* @brief Request for trace get the response in as event. The GUID used in the request will be returned in the event. */
+            /* @brief Run traceroute and return the result. Deprecated: blocks the implementation for the duration of the trace; use TraceAsync. */
             virtual uint32_t Trace (const string ipversion /* @in */,  const string endpoint /* @in */, const uint32_t nqueries /* @in */, const string guid /* @in */, string& response /* @out */) = 0;
 
             /* @brief Set the dhcp hostname */
@@ -280,21 +283,82 @@ namespace WPEFramework
                 enum { ID = ID_NETWORKMANAGER_NOTIFICATION };
 
                 // Network Notifications that other processes can subscribe to
-                virtual void onInterfaceStateChange(const InterfaceState state /* @in */, const string interface /* @in */){};
-                virtual void onActiveInterfaceChange(const string prevActiveInterface /* @in */, const string currentActiveInterface /* @in */){};
-                virtual void onIPAddressChange(const string interface /* @in */, const string ipversion /* @in */, const string ipaddress /* @in */, const IPStatus status /* @in */){};
-                virtual void onInternetStatusChange(const InternetStatus prevState /* @in */, const InternetStatus currState /* @in */, const string interface /* @in */, const string reason /* @in */){};
+                virtual void onInterfaceStateChange(const InterfaceState state /* @in */, const string& interface /* @in */){};
+                virtual void onActiveInterfaceChange(const string& prevActiveInterface /* @in */, const string& currentActiveInterface /* @in */){};
+                virtual void onIPAddressChange(const string& interface /* @in */, const string& ipversion /* @in */, const string& ipaddress /* @in */, const IPStatus status /* @in */){};
+                virtual void onInternetStatusChange(const InternetStatus prevState /* @in */, const InternetStatus currState /* @in */, const string& interface /* @in */, const string& reason /* @in */){};
 
                 // WiFi Notifications that other processes can subscribe to
-                virtual void onAvailableSSIDs(const string jsonOfScanResults /* @in */){};
-                virtual void onWiFiStateChange(const WiFiState state /* @in */, const string ssid /* @in */){};
-                virtual void onWiFiSignalQualityChange(const string ssid /* @in */, const int strength /* @in */, const int noise /* @in */, const int snr /* @in */, const WiFiSignalQuality quality /* @in */){};
-                virtual void onRouteChange(const string interface /* @in */, const string ipversion /* @in */, const string ipaddress /* @in */, const string gateway /* @in */, const string primarydns /* @in */){};
+                virtual void onAvailableSSIDs(const string& jsonOfScanResults /* @in */){};
+                virtual void onWiFiStateChange(const WiFiState state /* @in */, const string& ssid /* @in */){};
+                virtual void onWiFiSignalQualityChange(const string& ssid /* @in */, const int strength /* @in */, const int noise /* @in */, const int snr /* @in */, const WiFiSignalQuality quality /* @in */){};
+                virtual void onRouteChange(const string& interface /* @in */, const string& ipversion /* @in */, const string& ipaddress /* @in */, const string& gateway /* @in */, const string& primarydns /* @in */){};
             };
 
             // Allow other processes to register/unregister from our notifications
             virtual uint32_t Register(INetworkManager::INotification* notification) = 0;
             virtual uint32_t Unregister(INetworkManager::INotification* notification) = 0;
+
+            // Parsed summary of one ping run. Text fields keep ping's own formatting.
+            struct EXTERNAL PingResult {
+                bool success;                   // ping ran and exited successfully
+                string error;                   // empty when there is no error
+                bool countsReported;            // ping printed "N packets transmitted, M received, L% packet loss"
+                int32_t packetsTransmitted;     // valid when countsReported
+                int32_t packetsReceived;        // valid when countsReported
+                string packetLoss;              // valid when countsReported; as printed, without '%'
+                string tripMin;                 // round-trip times as printed; empty when not reported
+                string tripAvg;
+                string tripMax;
+                string tripStdDev;
+            };
+
+            // Contract for IPingCallback and ITraceCallback: Completed() is called on one thread shared by
+            // every PingAsync/TraceAsync result, so it must return promptly and must not wait for the result
+            // of another PingAsync or TraceAsync request. That includes calling the org.rdk.NetworkManager or
+            // org.rdk.Network Ping/Trace JSON-RPC methods, which use them. Such a wait cannot end before
+            // Completed() returns: it deadlocks, or lasts until the COM-RPC call times out. The synchronous
+            // Ping/Trace may be called. An in-process callback must also not release the last reference to
+            // this INetworkManager from Completed() or Release(): the implementation would be destroyed on the
+            // thread that is delivering the result.
+
+            // Receives the result of one PingAsync request.
+            struct EXTERNAL IPingCallback : virtual public Core::IUnknown
+            {
+                enum { ID = ID_NETWORKMANAGER_PING_CALLBACK };
+
+                virtual void Completed(const uint32_t result /* @in */, const PingResult& ping /* @in */) = 0;
+            };
+
+            // Receives the result of one TraceAsync request; output is traceroute's merged stdout and stderr.
+            struct EXTERNAL ITraceCallback : virtual public Core::IUnknown
+            {
+                enum { ID = ID_NETWORKMANAGER_TRACE_CALLBACK };
+
+                virtual void Completed(const uint32_t result /* @in */, const string& output /* @in */) = 0;
+            };
+
+            // PingAsync/TraceAsync return as soon as the request is queued:
+            //  - an error code (ERROR_BAD_REQUEST, ERROR_INPROGRESS when that kind's queue is full, ERROR_UNAVAILABLE)
+            //    means nothing was queued and the callback will never be called;
+            //  - ERROR_NONE means the implementation holds a reference to the callback until the request ends with
+            //    exactly one of: Completed(), then Release(); or Release() without Completed(), when the
+            //    implementation stops or its process dies. A caller that waits should treat its callback being
+            //    destroyed without Completed() as ERROR_UNAVAILABLE, and still use a timeout of its own.
+            // Use one callback object per request: Completed() does not say which request it belongs to. guid only
+            // names the request in the implementation's log.
+
+            /* @json:omit */
+            /* @brief Start ping and return immediately; callback->Completed() is called once with the result unless the implementation shuts down first. */
+            virtual uint32_t PingAsync(const string ipversion /* @in */, const string endpoint /* @in */,
+                                       const uint32_t count /* @in */, const uint16_t timeout /* @in */,
+                                       const string guid /* @in */, IPingCallback* callback /* @in */) = 0;
+
+            /* @json:omit */
+            /* @brief Start traceroute and return immediately; callback->Completed() is called once with the result unless the implementation shuts down first. */
+            virtual uint32_t TraceAsync(const string ipversion /* @in */, const string endpoint /* @in */,
+                                        const uint32_t nqueries /* @in */, const string guid /* @in */,
+                                        ITraceCallback* callback /* @in */) = 0;
 	private:
             static string& EmptyReason()
             {

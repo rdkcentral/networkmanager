@@ -43,6 +43,7 @@ using namespace std;
 #endif
 #include "NetworkManagerStunClient.h"
 #include "NetworkManagerPowerClient.h"
+#include "NetworkManagerDiagnostics.h"
 
 /* Forward declarations to avoid pulling GLib/libnm headers into this header */
 typedef struct _GMainContext GMainContext;
@@ -114,12 +115,6 @@ namespace WPEFramework
         class NetworkManagerImplementation : public Exchange::INetworkManager
                                            , public INetworkPowerCallback
         {
-            enum NetworkEvents
-            {
-                NETMGR_PING,
-                NETMGR_TRACE,
-            };
-
             class ConnectivityConf : public Core::JSON::Container {
                 public:
                     ConnectivityConf& operator=(const ConnectivityConf&) = delete;
@@ -304,7 +299,7 @@ namespace WPEFramework
                 uint32_t GetAvailableInterfaces (IInterfaceDetailsIterator*& interfaces/* @out */) override;
 
                 /* @brief Get the active Interface used for external world communication */
-                uint32_t GetPrimaryInterface (string& interface /* @out */) override;
+                uint32_t GetPrimaryInterface (string& interface /* @out */, InterfaceType& type /* @out */) override;
 
                 /* @brief Enable/Disable the given interface */
                 uint32_t SetInterfaceState(const string& interface/* @in */, const bool isEnabled/* @in */) override;
@@ -337,7 +332,7 @@ namespace WPEFramework
                 uint32_t GetWifiState(WiFiState &state) override;
                 uint32_t GetWiFiSignalQuality(string& ssid /* @out */, int& strength /* @out */, int& noise /* @out */, int& snr /* @out */, WiFiSignalQuality& quality /* @out */) override;
 
-                uint32_t SetStunEndpoint (string const endpoint /* @in */, const uint32_t port /* @in */, const uint32_t bindTimeout /* @in */, const uint32_t cacheTimeout /* @in */) override;
+                uint32_t SetStunEndpoint (const string& endpoint /* @in */, const uint32_t port /* @in */, const uint32_t bindTimeout /* @in */, const uint32_t cacheTimeout /* @in */) override;
                 uint32_t GetStunEndpoint (string &endpoint /* @out */, uint32_t& port /* @out */, uint32_t& bindTimeout /* @out */, uint32_t& cacheTimeout /* @out */) const override;
 
                 /* @brief Get ConnectivityTest Endpoints */
@@ -353,11 +348,20 @@ namespace WPEFramework
                 /* @brief Get the Public IP used for external world communication */
                 uint32_t GetPublicIP (string& interface /* @inout */, string &ipversion /* @inout */,  string& ipaddress /* @out */) override;
 
-                /* @brief Request for ping and get the response in as event. The GUID used in the request will be returned in the event. */
+                /* @brief Run ping and return the result. Deprecated: use PingAsync. */
                 uint32_t Ping (const string ipversion /* @in */,  const string endpoint /* @in */, const uint32_t noOfRequest /* @in */, const uint16_t timeOutInSeconds /* @in */, const string guid /* @in */, string& response /* @out */) override;
 
-                /* @brief Request for trace get the response in as event. The GUID used in the request will be returned in the event. */
+                /* @brief Run traceroute and return the result. Deprecated: use TraceAsync. */
                 uint32_t Trace (const string ipversion /* @in */,  const string endpoint /* @in */, const uint32_t noOfRequest /* @in */, const string guid /* @in */, string& response /* @out */) override;
+
+                uint32_t PingAsync(const string ipversion, const string endpoint, const uint32_t noOfRequest,
+                                   const uint16_t timeOutInSeconds, const string guid,
+                                   IPingCallback* callback) override;
+                uint32_t TraceAsync(const string ipversion, const string endpoint, const uint32_t noOfRequest,
+                                    const string guid, ITraceCallback* callback) override;
+
+                // Test seam: replaces the engine so tests can supply canned process output.
+                void SetDiagnosticsRunner(std::shared_ptr<Diagnostics::IProcessRunner> runner);
 
                 uint32_t GetSupportedSecurityModes(ISecurityModeIterator*& security /* @out */) const override;
 
@@ -373,15 +377,15 @@ namespace WPEFramework
 
                 /* Events */
                 void ReportInterfaceStateChange(const Exchange::INetworkManager::InterfaceState state, const string interface);
-                void ReportActiveInterfaceChange(const string prevActiveInterface, const string currentActiveinterface);
+                void ReportActiveInterfaceChange(const string& prevActiveInterface, const string currentActiveinterface);
                 void ReportIPAddressChange(const string interface, const string ipversion, const string ipaddress, const Exchange::INetworkManager::IPStatus status);
                 void ReportRouteChange(const string& interface, const string& ipversion);
                 void ReportRouteChange(const string& interface, const string& ipversion, const Exchange::INetworkManager::IPAddress& settings);
-                void ReportInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string interface, const string& reason = string());
+                void ReportInternetStatusChange(const Exchange::INetworkManager::InternetStatus prevState, const Exchange::INetworkManager::InternetStatus currState, const string& interface, const string& reason = string());
                 void OnDelegatedInternetStatusChange(const Exchange::INetworkManager::InternetStatus currState, const string& reason = string());
                 void ReportAvailableSSIDs(const JsonArray &arrayofWiFiScanResults);
-                void ReportWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string ssid);
-                void ReportWiFiSignalQualityChange(const string ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality);
+                void ReportWiFiStateChange(const Exchange::INetworkManager::WiFiState state, const string& ssid);
+                void ReportWiFiSignalQualityChange(const string& ssid, const int strength, const int noise, const int snr, const Exchange::INetworkManager::WiFiSignalQuality quality);
                 void logTelemetry(const std::string& eventName, const std::string& message);
 
                 // INetworkPowerCallback overrides
@@ -401,7 +405,20 @@ namespace WPEFramework
                  * fallback key, then default false (built-in monitor). */
                 bool resolveConnectivityCheckMgrEnabled(const Configuration& config) const;
                 void getInitialConnectionState(void);
-                void executeExternally(NetworkEvents event, const string commandToExecute, string& response);
+                // Validate a Ping/Trace request and queue it in the diagnostics engine (shared by PingAsync/TraceAsync
+                // and the deprecated sync Ping/Trace). Returns at once; ERROR_BAD_REQUEST, ERROR_INPROGRESS (lane
+                // full) or ERROR_UNAVAILABLE (engine stopped) mean nothing was queued and neither callback will run.
+                // Otherwise the request ends with exactly one call: done with its result, or dropped if the engine
+                // stops first. notify says which engine thread makes that call. guid only names the request in logs.
+                using PingDone = std::function<void(const uint32_t result, const PingResult& ping)>;
+                using TraceDone = std::function<void(const uint32_t result, const string& output)>;
+                using Dropped = std::function<void()>;
+                using Notify = Diagnostics::Engine::Notify;
+                uint32_t submitPing(const string& ipversion, const string& endpoint, const uint32_t count,
+                                    const uint16_t timeout, const string& guid, const Notify notify, PingDone done,
+                                    Dropped dropped);
+                uint32_t submitTrace(const string& ipversion, const string& endpoint, const uint32_t nqueries,
+                                     const string& guid, const Notify notify, TraceDone done, Dropped dropped);
                 void threadEventRegistration(bool iarmInit, bool iarmConnect);
                 void filterScanResults(JsonArray &ssids, const std::vector<std::string>& filterSsidslist, const std::vector<std::string>& filterFrequencies);
                 void startWiFiSignalQualityMonitor(int interval);
@@ -444,6 +461,7 @@ namespace WPEFramework
                 std::mutex m_condVariableMutex;
                 std::condition_variable m_condVariable;
                 std::unique_ptr<NetworkManagerPowerClient> m_powerClient;
+                std::unique_ptr<Diagnostics::Engine> m_diagnostics;
             public:
 #if defined(NM_BACKEND_GDBUS) || defined(NM_BACKEND_RDK)
                 IPAddress m_ethIPv4Address;
@@ -455,7 +473,7 @@ namespace WPEFramework
                                    Exchange::INetworkManager::IPAddress& out) const;
                 std::set<std::string> swapIpCache(const std::string& iface,
                                                   const std::string& ipFamily,
-                                                  IpFamilyCache newCache);
+                                                  IpFamilyCache&& newCache);
 
                 std::atomic<bool> m_ethConnected;
                 std::atomic<bool> m_wlanConnected;

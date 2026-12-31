@@ -24,12 +24,15 @@
 #include <string>
 #include <map>
 #include <mutex>
+#include <utility>
 #include <NetworkManager.h>
 #include "Module.h"
 #include "NetworkManagerGnomeEvents.h"
 #include "NetworkManagerLogger.h"
 #include "NetworkManagerSecretAgent.h"
 #include "NetworkManagerGnomeUtils.h"
+#include "NetworkManagerGnomeWIFI.h"
+#include "NetworkManagerGnomePropertyFollower.h"
 #include "NetworkManagerImplementation.h"
 #include "INetworkManager.h"
 #include <set>
@@ -50,6 +53,11 @@ namespace WPEFramework
        Written only by the event monitor; read by the proxy's pure readers. */
     static std::map<std::string, GnomeNetworkManagerEvents::InterfaceStateInfo> _ifaceStateCache;
     static std::mutex _ifaceStateCacheMutex;
+
+    /* WiFi connection snapshot served to GetConnectedSSID / GetWifiState.
+       Default-constructed (present == false) answers as "no WiFi device". */
+    static GnomeNetworkManagerEvents::WifiConnSnapshot _wifiConnCache;
+    static std::mutex _wifiConnCacheMutex;
 
     std::mutex hostnameMutex;
 
@@ -212,6 +220,69 @@ namespace WPEFramework
         return true;
     }
 
+    void GnomeNetworkManagerEvents::setWifiConnCache(const WifiConnSnapshot& snapshot)
+    {
+        std::lock_guard<std::mutex> lock(_wifiConnCacheMutex);
+        _wifiConnCache = snapshot;
+    }
+
+    GnomeNetworkManagerEvents::WifiConnSnapshot GnomeNetworkManagerEvents::getWifiConnCache()
+    {
+        std::lock_guard<std::mutex> lock(_wifiConnCacheMutex);
+        return _wifiConnCache;
+    }
+
+    void GnomeNetworkManagerEvents::refreshWifiConnCache(NMDevice* wifiDevice)
+    {
+        WifiConnSnapshot snapshot;
+        if (wifiDevice != nullptr && NM_IS_DEVICE_WIFI(wifiDevice))
+        {
+            snapshot.present = true;
+            snapshot.state = nm_device_get_state(wifiDevice);
+            NMAccessPoint* activeAP = nm_device_wifi_get_active_access_point(NM_DEVICE_WIFI(wifiDevice));
+            if (activeAP != nullptr)
+            {
+                snapshot.hasActiveAP = true;
+                getApInfo(activeAP, snapshot.ssidInfo, false);
+            }
+        }
+        setWifiConnCache(snapshot);
+        NMLOG_DEBUG("wifi connection cache: present=%d state=%d activeAP=%d ssid=%s",
+                    snapshot.present, static_cast<int>(snapshot.state), snapshot.hasActiveAP, snapshot.ssidInfo.ssid.c_str());
+    }
+
+    /* Plain cast: the follower only needs the pointer; tests may stub the getter. */
+    static GObject* activeAccessPointOf(GObject* wifiDevice)
+    {
+        return reinterpret_cast<GObject*>(nm_device_wifi_get_active_access_point(reinterpret_cast<NMDeviceWifi*>(wifiDevice)));
+    }
+
+    static void wifiConnChanged(GObject* wifiDevice, gpointer)
+    {
+        GnomeNetworkManagerEvents::refreshWifiConnCache(reinterpret_cast<NMDevice*>(wifiDevice));
+    }
+
+    /* Every active-AP property the snapshot holds; see refreshWifiConnCache / getApInfo. */
+    static PropertyFollower _wifiApFollower(NM_DEVICE_WIFI_ACTIVE_ACCESS_POINT, &activeAccessPointOf,
+        { NM_ACCESS_POINT_SSID, NM_ACCESS_POINT_BSSID, NM_ACCESS_POINT_STRENGTH, NM_ACCESS_POINT_FREQUENCY,
+          NM_ACCESS_POINT_FLAGS, NM_ACCESS_POINT_WPA_FLAGS, NM_ACCESS_POINT_RSN_FLAGS, NM_ACCESS_POINT_MAX_BITRATE },
+        &wifiConnChanged, nullptr);
+
+    void GnomeNetworkManagerEvents::startWifiConnTracking(NMDevice* wifiDevice)
+    {
+        if (wifiDevice != nullptr && NM_IS_DEVICE_WIFI(wifiDevice))
+            _wifiApFollower.start(G_OBJECT(wifiDevice));
+        else
+            _wifiApFollower.stop();
+        refreshWifiConnCache(wifiDevice);
+    }
+
+    void GnomeNetworkManagerEvents::stopWifiConnTracking()
+    {
+        _wifiApFollower.stop();
+        setWifiConnCache(WifiConnSnapshot{});
+    }
+
     static void primaryConnectionCb(NMClient *client, GParamSpec *param, NMEvents *nmEvents)
     {
         NMActiveConnection *primaryConn;
@@ -241,11 +312,12 @@ namespace WPEFramework
                     NMLOG_INFO("default interface is %s", newIface.c_str());
                 }
             }
-            GnomeNetworkManagerEvents::onActiveInterfaceChangeCb(newIface);
+
+            GnomeNetworkManagerEvents::onActiveInterfaceChangeCb(std::move(newIface));
         }
         else
         {
-            GnomeNetworkManagerEvents::onActiveInterfaceChangeCb(newIface);
+            GnomeNetworkManagerEvents::onActiveInterfaceChangeCb(std::move(newIface));
             NMLOG_WARNING("now there's no active connection");
         }
     }
@@ -317,7 +389,7 @@ namespace WPEFramework
                     uint32_t prefix = nm_ip_address_get_prefix(addr);
                     if (isIPv6) {
                         if (isIPv6LinkLocal(addrString)) {
-                            newCache.linkLocalAddresses.insert(addrString);
+                            newCache.linkLocalAddresses.insert(std::move(addrString));
                         } else if (isIPv6ULA(addrString)) {
                             newCache.uniqueLocalAddresses.insert(addrString);
                         } else {
@@ -356,18 +428,33 @@ namespace WPEFramework
         }
 
         /* Swap new snapshot into instance cache; collect old global address keys for diff. */
+        std::set<std::string> newKeys;
+        for (const auto& address : newCache.globalAddresses) {
+            newKeys.insert(address.first);
+        }
+
+        std::string family = isIPv6 ? "IPv6" : "IPv4";
+        const bool routeReady = newCache.valid
+            && !newCache.globalAddresses.empty()
+            && !newCache.gateway.empty()
+            && !newCache.primarydns.empty();
+        Exchange::INetworkManager::IPAddress routeAddress;
+        if (routeReady) {
+            routeAddress = newCache.toIPAddress();
+            routeAddress.ipversion = family;
+        }
+
         std::set<std::string> oldKeys = _instance->swapIpCache(
-            ifname, isIPv6 ? "IPv6" : "IPv4", newCache);
+            ifname, family, std::move(newCache));
 
         /* Emit address acquired/lost events from global-address key diff (outside the lock). */
-        std::string family = isIPv6 ? "IPv6" : "IPv4";
-        for (const auto& kv : newCache.globalAddresses) {
-            if (oldKeys.find(kv.first) == oldKeys.end()) {
-                _instance->ReportIPAddressChange(ifname, family, kv.first, Exchange::INetworkManager::IP_ACQUIRED);
+        for (const auto& key : newKeys) {
+            if (oldKeys.find(key) == oldKeys.end()) {
+                _instance->ReportIPAddressChange(ifname, family, key, Exchange::INetworkManager::IP_ACQUIRED);
             }
         }
         for (const auto& key : oldKeys) {
-            if (newCache.globalAddresses.find(key) == newCache.globalAddresses.end()) {
+            if (newKeys.find(key) == newKeys.end()) {
                 _instance->ReportIPAddressChange(ifname, family, key, Exchange::INetworkManager::IP_LOST);
             }
         }
@@ -378,15 +465,8 @@ namespace WPEFramework
            funnel here, so a single emission per snapshot covers all three.
            Each family emits independently — dual-stack consumers will see one
            event per family. */
-        if (newCache.valid
-            && !newCache.globalAddresses.empty()
-            && !newCache.gateway.empty()
-            && !newCache.primarydns.empty()) {
-            /* Values are already in hand from the snapshot we just built, so emit
-               them directly instead of having ReportRouteChange re-query the cache. */
-            Exchange::INetworkManager::IPAddress ipAddress = newCache.toIPAddress();
-            ipAddress.ipversion = family;
-            _instance->ReportRouteChange(ifname, family, ipAddress);
+        if (routeReady) {
+            _instance->ReportRouteChange(ifname, family, routeAddress);
         }
     }
 
@@ -478,6 +558,9 @@ namespace WPEFramework
                 NMLOG_FATAL("not a wifi device !");
                 return;
             }
+            /* Refresh before dispatching onWIFIStateChanged so a client reacting to
+               the event reads the new state from GetWifiState / GetConnectedSSID. */
+            refreshWifiConnCache(device);
             std::string wifiState;
             /* SSID NM is activating (pairing/connecting); empty once the activation is torn down */
             std::string attemptingSSID = "";
@@ -536,7 +619,7 @@ namespace WPEFramework
                     case NM_DEVICE_STATE_UNAVAILABLE:
                     case NM_DEVICE_STATE_DISCONNECTED:
                         wifiState = "WIFI_STATE_DISCONNECTED";
-                        GnomeNetworkManagerEvents::onWIFIStateChanged(Exchange::INetworkManager::WIFI_STATE_DISCONNECTED, attemptingSSID);
+                        GnomeNetworkManagerEvents::onWIFIStateChanged(Exchange::INetworkManager::WIFI_STATE_DISCONNECTED, std::move(attemptingSSID));
                         refreshIpFamilyCache(device, false);
                         refreshIpFamilyCache(device, true);
                         GnomeNetworkManagerEvents::onInterfaceStateChangeCb(Exchange::INetworkManager::INTERFACE_LINK_DOWN, nmUtils::wlanIface());
@@ -674,6 +757,9 @@ namespace WPEFramework
             if (!iface) return;
             std::string ifname = iface;
             if(ifname == nmUtils::wlanIface()) {
+                /* Seed the WiFi snapshot before INTERFACE_ADDED so a client reacting
+                   to the event reads the new device from GetWifiState / GetConnectedSSID. */
+                GnomeNetworkManagerEvents::startWifiConnTracking(device);
                 GnomeNetworkManagerEvents::onInterfaceStateChangeCb(Exchange::INetworkManager::INTERFACE_ADDED, nmUtils::wlanIface());
                 NMLOG_INFO("WIFI device added: %s", ifname.c_str());
             }
@@ -737,6 +823,7 @@ namespace WPEFramework
             if (!iface) return;
             std::string ifname = iface;
             if(ifname == nmUtils::wlanIface()) {
+                GnomeNetworkManagerEvents::stopWifiConnTracking();
                 GnomeNetworkManagerEvents::onInterfaceStateChangeCb(Exchange::INetworkManager::INTERFACE_REMOVED, nmUtils::wlanIface());
                 NMLOG_INFO("WIFI device removed: %s", ifname.c_str());
             }
@@ -775,7 +862,7 @@ namespace WPEFramework
             if (_instance) {
                 for (const char* family : {"IPv4", "IPv6"}) {
                     IpFamilyCache empty;
-                    std::set<std::string> oldKeys = _instance->swapIpCache(ifname, family, empty);
+                    std::set<std::string> oldKeys = _instance->swapIpCache(ifname, family, std::move(empty));
                     for (const auto& key : oldKeys) {
                         _instance->ReportIPAddressChange(ifname, family, key, Exchange::INetworkManager::IP_LOST);
                     }
@@ -918,6 +1005,9 @@ namespace WPEFramework
                 {
                     NMDeviceState devState =  nm_device_get_state(device);
                     GnomeNetworkManagerEvents::updateInterfaceStateCache(ifname, devState, nm_device_get_hw_address(device));
+                    /* Seed the WiFi connection snapshot whatever the device state. */
+                    if (ifname == nmUtils::wlanIface())
+                        GnomeNetworkManagerEvents::startWifiConnTracking(device);
 
                     if(devState > NM_DEVICE_STATE_DISCONNECTED && devState <= NM_DEVICE_STATE_ACTIVATED)
                     {
@@ -1073,6 +1163,8 @@ namespace WPEFramework
             }
         }
 
+        stopWifiConnTracking();
+
         NMLOG_DEBUG("Signal handlers cleanup complete");
     }
 
@@ -1149,7 +1241,7 @@ namespace WPEFramework
 
         NMLOG_DEBUG("%s interface state changed - %s", iface.c_str(), state.c_str());
         if(_instance != nullptr && (iface == nmUtils::wlanIface() || iface == nmUtils::ethIface()))
-            _instance->ReportInterfaceStateChange(static_cast<Exchange::INetworkManager::InterfaceState>(newState), iface);
+            _instance->ReportInterfaceStateChange(static_cast<Exchange::INetworkManager::InterfaceState>(newState), std::move(iface));
     }
 
     void GnomeNetworkManagerEvents::onWIFIStateChanged(uint8_t state, std::string ssid)
