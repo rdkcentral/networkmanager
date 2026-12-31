@@ -28,8 +28,6 @@
 #include <utility>
 #include <chrono>
 #include <thread>
-#include <atomic>
-#include <pthread.h>
 
 #include "FactoriesImplementation.h"
 #include "WrapsMock.h"
@@ -728,20 +726,6 @@ TEST_F(WifiConnCacheEventTest, stopWifiConnTracking_reports_absent)
     EXPECT_EQ(response, _T("{\"state\":1,\"status\":\"WIFI_STATE_DISABLED\",\"success\":true}"));
 }
 
-/* Set from an idle callback dispatched by the event monitor's running main loop
-   (default context, thread "nm_event_thrd"). Static so a late dispatch after a
-   timed-out wait still writes to valid storage. */
-static std::atomic<bool> s_monitorLoopRunning{false};
-
-static gboolean markMonitorLoopRunning(gpointer)
-{
-    char name[16] = {0};
-    pthread_getname_np(pthread_self(), name, sizeof(name));
-    if (std::string(name) == "nm_event_thrd")
-        s_monitorLoopRunning.store(true);
-    return G_SOURCE_REMOVE;
-}
-
 TEST_F(WifiConnCacheEventTest, startupWalk_seedsDisconnectedWifiDevice)
 {
     /* The fixture's event monitor walked an empty device list; restart it with an
@@ -758,32 +742,34 @@ TEST_F(WifiConnCacheEventTest, startupWalk_seedsDisconnectedWifiDevice)
     deviceState = NM_DEVICE_STATE_DISCONNECTED;
     activeAP = nullptr;
 
-    /* The walk seeds the snapshot before g_main_loop_run(); a quit issued before the
-       loop runs is lost and the join would hang. Stop only once the loop has
-       dispatched our idle callback (which also implies the walk has finished). */
-    s_monitorLoopRunning.store(false);
-    g_idle_add(markMonitorLoopRunning, nullptr);
-    ASSERT_TRUE(monitor->startNetworkMangerEventMonitor());
-    constexpr int kLoopStartTimeoutSec = 30;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kLoopStartTimeoutSec);
-    while (!s_monitorLoopRunning.load() && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    if (!s_monitorLoopRunning.load())
+    /* The event monitor uses an isolated GMainContext, so an idle callback added
+       with g_idle_add() would run on the test's default context, not the monitor's
+       context. Wait for the startup walk's observable result instead. */
+    EXPECT_TRUE(monitor->startNetworkMangerEventMonitor());
+    constexpr int kStartupTimeoutSec = 30;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStartupTimeoutSec);
+    bool snapshotSeeded = false;
+    while (!snapshotSeeded && std::chrono::steady_clock::now() < deadline) {
+        const auto snapshot = Plugin::GnomeNetworkManagerEvents::getWifiConnCache();
+        snapshotSeeded = snapshot.present
+            && snapshot.state == NM_DEVICE_STATE_DISCONNECTED
+            && !snapshot.hasActiveAP;
+        if (!snapshotSeeded)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!snapshotSeeded)
     {
-        /* A monitor whose loop never ran cannot be stopped (the quit is lost and the
-           join hangs), and returning would run teardown while the monitor thread may
-           still use the fixture, its mocks and objects. Abort the process instead. */
-        fprintf(stderr, "FATAL: %s: event monitor main loop did not start within %d s\n",
-                ::testing::UnitTest::GetInstance()->current_test_info()->name(), kLoopStartTimeoutSec);
-        fflush(stderr);
-        std::abort();
+        monitor->stopNetworkMangerEventMonitor();
+        g_ptr_array_free(devices, FALSE);
+        FAIL() << "event monitor startup walk did not seed the disconnected WiFi snapshot within "
+               << kStartupTimeoutSec << " s";
+        return;
     }
 
     EXPECT_EQ(Core::ERROR_NONE, handler.Invoke(connection, _T("GetWifiState"), _T(""), response));
     EXPECT_EQ(response, _T("{\"state\":2,\"status\":\"WIFI_STATE_DISCONNECTED\",\"success\":true}"));
     EXPECT_EQ(connectedSsid(), _T("{\"ssid\":\"\",\"bssid\":\"\",\"security\":0,\"strength\":0,\"frequency\":0,\"rate\":0,\"noise\":0,\"success\":true}"));
 
-    /* Loop is running, so the quit is not lost; join before the device list goes away. */
     monitor->stopNetworkMangerEventMonitor();
     g_ptr_array_free(devices, FALSE);
 }
